@@ -1,0 +1,865 @@
+use crate::instruments::{instruments, DrumVoice, Instruments, Synth};
+use crate::samples::{self, Sample};
+use std::{
+    array,
+    io::{self, Read, Write},
+    path::Path,
+};
+
+pub const CLIP_BARS: usize = 4;
+pub const CLIP_STEPS: usize = STEPS * CLIP_BARS;
+pub const EMPTY: u8 = 255;
+pub type ArrangementBar = [u8; 4];
+
+pub fn placement(scene: usize, phase: usize) -> u8 {
+    (scene * CLIP_BARS + phase) as u8
+}
+pub fn source(value: u8) -> (usize, usize) {
+    (value as usize / CLIP_BARS, value as usize % CLIP_BARS)
+}
+
+#[derive(Clone)]
+pub struct Clip {
+    pub steps: [u8; CLIP_STEPS],
+    pub velocity: [[u8; 8]; CLIP_STEPS],
+    pub duration: [[u8; 8]; CLIP_STEPS],
+    pub bars: u8,
+    pub audio: Option<Sample>,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self {
+            steps: [0; CLIP_STEPS],
+            velocity: [[0; 8]; CLIP_STEPS],
+            duration: [[0; 8]; CLIP_STEPS],
+            bars: 1,
+            audio: None,
+        }
+    }
+}
+
+pub const TRACKS: [&str; 4] = ["Drums", "Bass", "Chords", "Lead"];
+pub const BANKS: [&[&str]; 4] = [
+    &[
+        "Analog Kit",
+        "Dust Kit",
+        "Club Kit",
+        "Breaks Kit",
+        "606 Circuit",
+        "707 Digital",
+        "808 Sub",
+        "909 Hybrid",
+        "Studio Acoustic",
+        "Industrial Room",
+    ],
+    &[
+        "Round Sub",
+        "Pulse Bass",
+        "Rubber Bass",
+        "Wide Bass",
+        "Deep Stack",
+        "Finger Bass",
+        "Acid Bass",
+        "Reese Bass",
+    ],
+    &[
+        "Soft Keys",
+        "Glass Pad",
+        "Warm Organ",
+        "Silk Strings",
+        "Tine Piano",
+        "Analog Brass",
+        "Air Choir",
+        "Mallet Keys",
+    ],
+    &[
+        "Bright Pluck",
+        "Hollow Lead",
+        "Bell",
+        "Prism Lead",
+        "Reed Lead",
+        "Stereo Saw",
+        "String Pluck",
+        "Breath Lead",
+    ],
+];
+pub const DRUMS: [&str; 8] = [
+    "Kick",
+    "Snare",
+    "Closed hat",
+    "Open hat",
+    "Clap",
+    "Low tom",
+    "High tom",
+    "Rim",
+];
+const SCALE: [u8; 8] = [0, 2, 3, 5, 7, 8, 10, 12];
+pub const NOTES: [&str; 8] = ["C", "D", "Eb", "F", "G", "Ab", "Bb", "C+"];
+pub const SCENES: usize = 4;
+pub const STEPS: usize = 16;
+pub const MAX_BARS: usize = 32;
+
+#[derive(Clone)]
+pub struct Project {
+    pub bpm: u16,
+    pub clips: [[Clip; 4]; SCENES],
+    pub drum_samples: [Option<Sample>; 8],
+    pub preset: [u8; 4],
+    pub volume: [u8; 4],
+    pub mute: [bool; 4],
+    pub order: [ArrangementBar; MAX_BARS],
+    pub bars: usize,
+}
+impl Project {
+    pub fn blank() -> Self {
+        Self {
+            bpm: 116,
+            clips: array::from_fn(|_| array::from_fn(|_| Clip::default())),
+            drum_samples: array::from_fn(|_| None),
+            preset: [0; 4],
+            volume: [80, 68, 55, 60],
+            mute: [false; 4],
+            order: [[EMPTY; 4]; MAX_BARS],
+            bars: 1,
+        }
+    }
+    pub fn demo() -> Self {
+        let mut song = Self::blank();
+        song.bars = 8;
+        for (bar, scene) in [0, 0, 1, 1, 2, 2, 1, 3].into_iter().enumerate() {
+            song.order[bar] = [placement(scene, 0); 4];
+        }
+        for scene in 0..SCENES {
+            let [drums, bass, chords, lead] = &mut song.clips[scene];
+            let root = [0, 3, 5, 0][scene];
+            for step in [0, 8] {
+                drums.steps[step] |= 1;
+            }
+            if scene != 3 {
+                for step in [4, 12] {
+                    drums.steps[step] |= 2;
+                }
+                for step in (0..16).step_by(2) {
+                    drums.steps[step] |= 4;
+                }
+            }
+            if scene == 2 {
+                for step in [6, 10, 14] {
+                    drums.steps[step] |= 8;
+                }
+            }
+            for step in [0, 3, 6, 8, 11, 14] {
+                bass.steps[step] = 1 << root;
+            }
+            let chord = (1 << root) | (1 << ((root + 2) % 7)) | (1 << ((root + 4) % 7));
+            for step in [0, 4, 8, 12] {
+                chords.steps[step] = chord;
+            }
+            if scene == 1 || scene == 2 {
+                for (step, note) in [(2, 4), (5, 2), (7, 6), (10, 7), (13, 4), (15, 1)] {
+                    lead.steps[step] = 1 << note;
+                }
+            }
+        }
+        let lead = &mut song.clips[2][3];
+        lead.bars = 2;
+        lead.duration[2][4] = 3;
+        lead.velocity[2][4] = 110;
+        for (step, note, length, velocity) in [(16, 5, 5, 100), (23, 4, 2, 79), (27, 2, 4, 90)] {
+            lead.steps[step] = 1 << note;
+            lead.duration[step][note] = length;
+            lead.velocity[step][note] = velocity;
+        }
+        song.order[5][3] = placement(2, 1);
+        song.order[7][1] = EMPTY;
+        song
+    }
+    pub fn sample_count(&self) -> usize {
+        self.drum_samples
+            .iter()
+            .chain(self.clips.iter().flatten().map(|clip| &clip.audio))
+            .flatten()
+            .map(Sample::len)
+            .sum()
+    }
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut out = io::BufWriter::new(std::fs::File::create(path)?);
+        out.write_all(b"LITELIVE02")?;
+        out.write_all(&self.bpm.to_le_bytes())?;
+        out.write_all(&self.preset)?;
+        out.write_all(&self.volume)?;
+        out.write_all(&self.mute.map(u8::from))?;
+        out.write_all(&[self.bars as u8])?;
+        for bar in &self.order[..self.bars] {
+            out.write_all(bar)?;
+        }
+        for clip in self.clips.iter().flatten() {
+            out.write_all(&[clip.bars])?;
+            out.write_all(&clip.steps)?;
+            for lane in clip.velocity.iter().chain(&clip.duration) {
+                out.write_all(lane)?;
+            }
+            Sample::encode(clip.audio.as_ref(), &mut out)?;
+        }
+        for drum in &self.drum_samples {
+            Sample::encode(drum.as_ref(), &mut out)?;
+        }
+        out.flush()
+    }
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut input = io::BufReader::new(std::fs::File::open(path)?);
+        let version = samples::read::<10>(&mut input)?;
+        let mut song = Self::blank();
+        song.bpm = u16::from_le_bytes(samples::read(&mut input)?);
+        song.preset = samples::read(&mut input)?;
+        song.volume = samples::read(&mut input)?;
+        let mute: [u8; 4] = samples::read(&mut input)?;
+        if !(40..=240).contains(&song.bpm)
+            || song
+                .preset
+                .iter()
+                .zip(BANKS)
+                .any(|(&v, bank)| usize::from(v) >= bank.len())
+            || song.volume.iter().any(|&v| v > 100)
+            || mute.iter().any(|&v| v > 1)
+        {
+            return Err(samples::invalid());
+        }
+        song.mute = mute.map(|v| v == 1);
+        match &version {
+            b"LOOPLIGHT1" => {
+                for clip in song.clips.iter_mut().flatten() {
+                    clip.steps[..STEPS].copy_from_slice(&samples::read::<STEPS>(&mut input)?);
+                }
+                let mut order = Vec::new();
+                input.take((MAX_BARS + 1) as u64).read_to_end(&mut order)?;
+                if order.is_empty()
+                    || order.len() > MAX_BARS
+                    || order.iter().any(|&v| v as usize >= SCENES)
+                {
+                    return Err(samples::invalid());
+                }
+                song.bars = order.len();
+                for (i, scene) in order.into_iter().enumerate() {
+                    song.order[i] = [placement(scene as usize, 0); 4];
+                }
+            }
+            // Read the previous format header for existing projects.
+            b"LITELIVE02" | b"LOOPLIGHT2" => {
+                let [bars] = samples::read(&mut input)?;
+                song.bars = bars as usize;
+                if !(1..=MAX_BARS).contains(&song.bars) {
+                    return Err(samples::invalid());
+                }
+                for bar in &mut song.order[..song.bars] {
+                    *bar = samples::read(&mut input)?;
+                    if bar
+                        .iter()
+                        .any(|&v| v != EMPTY && v as usize >= SCENES * CLIP_BARS)
+                    {
+                        return Err(samples::invalid());
+                    }
+                }
+                let mut budget = samples::SAMPLE_BUDGET;
+                for clip in song.clips.iter_mut().flatten() {
+                    [clip.bars] = samples::read(&mut input)?;
+                    if !(1..=CLIP_BARS as u8).contains(&clip.bars) {
+                        return Err(samples::invalid());
+                    }
+                    clip.steps = samples::read(&mut input)?;
+                    for lane in &mut clip.velocity {
+                        *lane = samples::read(&mut input)?;
+                        if lane.iter().any(|&v| v > 127) {
+                            return Err(samples::invalid());
+                        }
+                    }
+                    for lane in &mut clip.duration {
+                        *lane = samples::read(&mut input)?;
+                        if lane.iter().any(|&v| v as usize > CLIP_STEPS) {
+                            return Err(samples::invalid());
+                        }
+                    }
+                    clip.audio = Sample::decode(&mut input, &mut budget)?;
+                }
+                for drum in &mut song.drum_samples {
+                    *drum = Sample::decode(&mut input, &mut budget)?;
+                }
+                if input.read(&mut [0])? != 0 {
+                    return Err(samples::invalid());
+                }
+            }
+            _ => return Err(samples::invalid()),
+        }
+        Ok(song)
+    }
+}
+
+#[derive(Clone)]
+pub struct Playback {
+    pub song: Project,
+    pub scene: [usize; 4],
+    pub launch: [u64; 4],
+    pub playing: bool,
+    pub arrangement: bool,
+    pub restart: u64,
+    pub recording: bool,
+}
+impl Playback {
+    pub fn new(song: Project) -> Self {
+        Self {
+            song,
+            scene: [0; 4],
+            launch: [0; 4],
+            recording: false,
+            playing: false,
+            arrangement: false,
+            restart: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    age: f32,
+    length: f32,
+    gate: f32,
+    synth: Synth,
+    drum: DrumVoice,
+    last: [f32; 2],
+    tail: [f32; 2],
+    preset: u8,
+    gain: f32,
+}
+pub struct Engine {
+    current: Playback,
+    active: ArrangementBar,
+    launch: [u64; 4],
+    drum_strikes: [usize; 8],
+    pub recorded_bar: Option<ArrangementBar>,
+    audio_position: [f64; 4],
+    pub clip_steps: [usize; 4],
+    voices: [[Voice; 8]; 4],
+    rate: f32,
+    next_step: f64,
+    step: usize,
+    bar: usize,
+    bank: &'static Instruments,
+    master_gain: f32,
+    recovery: f32,
+    declick: f32,
+    last_tracks: [[f32; 2]; 4],
+    track_tails: [[f32; 2]; 4],
+    pub position: usize,
+}
+impl Engine {
+    pub fn new(rate: u32) -> Self {
+        Self {
+            current: Playback::new(Project::blank()),
+            active: [EMPTY; 4],
+            launch: [0; 4],
+            recorded_bar: None,
+            drum_strikes: [0; 8],
+            audio_position: [0.; 4],
+            clip_steps: [0; 4],
+            voices: [[Voice::default(); 8]; 4],
+            rate: rate as f32,
+            next_step: 0.,
+            step: 0,
+            bar: 0,
+            bank: instruments(),
+            master_gain: 0.86,
+            recovery: 1. - (-1. / (0.085 * rate as f32)).exp(),
+            declick: (-1. / (0.0015 * rate as f32)).exp(),
+            last_tracks: [[0.; 2]; 4],
+            track_tails: [[0.; 2]; 4],
+            position: 0,
+        }
+    }
+    pub fn update(&mut self, state: Playback) {
+        if state.restart != self.current.restart
+            || state.playing != self.current.playing
+            || state.arrangement != self.current.arrangement
+        {
+            self.voices = [[Voice::default(); 8]; 4];
+            self.drum_strikes = [0; 8];
+            self.next_step = 0.;
+            self.master_gain = 0.86;
+            self.last_tracks = [[0.; 2]; 4];
+            self.track_tails = [[0.; 2]; 4];
+            self.step = 0;
+            self.bar = 0;
+            self.position = 0;
+            self.active = [EMPTY; 4];
+            self.clip_steps = [0; 4];
+        }
+        self.current = state;
+    }
+    pub fn scene_mask(&self) -> usize {
+        self.active
+            .iter()
+            .enumerate()
+            .map(|(track, &value)| {
+                let scene = if value == EMPTY { 4 } else { source(value).0 };
+                scene << (track * 3)
+            })
+            .sum()
+    }
+    fn trigger_step(&mut self) {
+        let song = &self.current.song;
+        let step_seconds = 15. / f64::from(song.bpm);
+        if self.step == 0 {
+            let previous = self.active;
+            if self.current.arrangement {
+                self.active = song.order[self.bar % song.bars];
+            } else {
+                for (track, active) in self.active.iter_mut().enumerate() {
+                    let scene = self.current.scene[track];
+                    let bars = song.clips[scene][track].bars as usize;
+                    let phase = if *active == EMPTY
+                        || source(*active).0 != scene
+                        || self.launch[track] != self.current.launch[track]
+                    {
+                        0
+                    } else {
+                        (source(*active).1 + 1) % bars
+                    };
+                    *active = placement(scene, phase);
+                }
+                self.launch = self.current.launch;
+                if self.current.recording {
+                    self.recorded_bar = Some(self.active);
+                }
+            }
+            for (track, &value) in self.active.iter().enumerate() {
+                self.audio_position[track] = if value == EMPTY {
+                    0.
+                } else {
+                    source(value).1 as f64 * step_seconds * STEPS as f64
+                };
+                let continues_clip = value != EMPTY
+                    && previous[track] != EMPTY
+                    && source(previous[track]).0 == source(value).0
+                    && source(previous[track]).1 + 1 == source(value).1;
+                if !continues_clip {
+                    self.voices[track] = [Voice::default(); 8];
+                    self.track_tails[track] = self.last_tracks[track];
+                }
+            }
+        }
+        self.position = self.bar % song.bars * STEPS + self.step;
+        let beat = 60. / song.bpm as f32;
+        for (track, voices) in self.voices.iter_mut().enumerate() {
+            let value = self.active[track];
+            if value == EMPTY {
+                continue;
+            }
+            let (scene, phase) = source(value);
+            let clip = &song.clips[scene][track];
+            if phase >= clip.bars as usize || clip.audio.is_some() {
+                continue;
+            }
+            let step = phase * STEPS + self.step;
+            self.clip_steps[track] = step;
+            let mask = clip.steps[step];
+            if track == 0 && mask & 12 == 4 {
+                let open_hat = &mut voices[3];
+                open_hat.tail = open_hat.last;
+                open_hat.last = [0.; 2];
+                open_hat.length = 0.;
+            }
+            for (lane, voice) in voices.iter_mut().enumerate() {
+                if mask & (1 << lane) == 0 {
+                    continue;
+                }
+                let midi = [0, 36, 48, 60][track] + SCALE[lane];
+                let duration = clip.duration[step][lane];
+                let velocity = clip.velocity[step][lane];
+                let preset = song.preset[track];
+                let gain = if velocity == 0 {
+                    1.
+                } else {
+                    velocity as f32 / 100.
+                };
+                let gate = if duration == 0 {
+                    beat * [0., 0.46, 1.1, 0.52][track]
+                } else {
+                    duration as f32 * step_seconds as f32
+                };
+                let hz = 440. * 2_f32.powf((midi as f32 - 69.) / 12.);
+                let mut drum = DrumVoice::default();
+                let length = if track != 0 {
+                    gate + Synth::release(track, preset)
+                } else if let Some(sample) = &song.drum_samples[lane] {
+                    sample.duration()
+                } else {
+                    drum = DrumVoice::new(preset, lane, self.drum_strikes[lane], gain, self.bank);
+                    self.drum_strikes[lane] = self.drum_strikes[lane].wrapping_add(1);
+                    drum.duration
+                };
+                *voice = Voice {
+                    preset,
+                    gain,
+                    gate,
+                    length,
+                    drum,
+                    tail: voice.last,
+                    synth: if track == 0 {
+                        Synth::default()
+                    } else {
+                        Synth::new(track, preset, hz, self.rate, gate, gain)
+                    },
+                    ..Voice::default()
+                };
+            }
+        }
+        self.step += 1;
+        if self.step == STEPS {
+            self.step = 0;
+            self.bar = (self.bar + 1) % song.bars;
+        }
+        self.next_step += f64::from(self.rate) * step_seconds;
+    }
+    pub fn frame(&mut self) -> [f32; 2] {
+        let (tracks, _) = self.mix_frame();
+        array::from_fn(|channel| tracks.iter().map(|stereo| stereo[channel]).sum())
+    }
+    fn mix_frame(&mut self) -> ([[f32; 2]; 4], [f32; 2]) {
+        if !self.current.playing {
+            return ([[0.; 2]; 4], [0.; 2]);
+        }
+        if self.next_step <= 0. {
+            self.trigger_step();
+        }
+        self.next_step -= 1.;
+        let mut tracks = [[0.; 2]; 4];
+        let song = &self.current.song;
+        for (track, voices) in self.voices.iter_mut().enumerate() {
+            tracks[track] = self.track_tails[track];
+            self.track_tails[track] = decay_tail(self.track_tails[track], self.declick);
+            self.last_tracks[track] = [0.; 2];
+            if self.active[track] == EMPTY {
+                continue;
+            }
+            let (scene, phase) = source(self.active[track]);
+            let clip = &song.clips[scene][track];
+            if phase >= clip.bars as usize {
+                continue;
+            }
+            let signal = if let Some(sample) = &clip.audio {
+                let output = sample.at(self.audio_position[track]);
+                self.audio_position[track] += 1. / f64::from(self.rate);
+                output
+            } else {
+                let mut stereo = [0.; 2];
+                for (lane, voice) in voices.iter_mut().enumerate() {
+                    let hit = if voice.age < voice.length {
+                        let result = match (track, &song.drum_samples[lane]) {
+                            (0, Some(sample)) => sample
+                                .at(f64::from(voice.age))
+                                .map(|sample| sample * voice.gain),
+                            (0, None) => {
+                                let quiet = (voice.gain / 0.25).min(1.);
+                                voice
+                                    .drum
+                                    .frame(self.bank, voice.preset, lane, voice.age)
+                                    .map(|sample| sample * quiet)
+                            }
+                            _ => voice
+                                .synth
+                                .frame(self.bank, track, voice.preset, voice.age, voice.gate)
+                                .map(|sample| sample * voice.gain),
+                        };
+                        voice.age += 1. / self.rate;
+                        result
+                    } else {
+                        [0.; 2]
+                    };
+                    voice.last = array::from_fn(|ch| hit[ch] + voice.tail[ch]);
+                    voice.tail = decay_tail(voice.tail, self.declick);
+                    for (ch, sample) in stereo.iter_mut().enumerate() {
+                        *sample += voice.last[ch];
+                    }
+                }
+                stereo
+            };
+            if song.mute[track] {
+                tracks[track] = [0.; 2];
+                continue;
+            }
+            let gain = song.volume[track] as f32 * 0.01;
+            let pan = [0., 0., -0.24, 0.28][track];
+            let current = [signal[0] * gain * (1. - pan), signal[1] * gain * (1. + pan)];
+            for ch in 0..2 {
+                tracks[track][ch] += current[ch];
+            }
+            self.last_tracks[track] = tracks[track];
+        }
+        let raw: [f32; 2] = array::from_fn(|c| tracks.iter().map(|stereo| stereo[c]).sum());
+        // Shared peak control preserves stereo balance and keeps the stems summable.
+        let peak = tracks
+            .iter()
+            .flatten()
+            .chain(raw.iter())
+            .fold(0_f32, |p, s| p.max(s.abs()));
+        let target = (0.94 / peak.max(0.001)).min(0.86);
+        self.master_gain = target.min(self.master_gain + (0.86 - self.master_gain) * self.recovery);
+        for stereo in &mut tracks {
+            *stereo = stereo.map(|sample| sample * self.master_gain);
+        }
+        (tracks, raw.map(|sample| sample * self.master_gain))
+    }
+}
+fn decay_tail(tail: [f32; 2], coefficient: f32) -> [f32; 2] {
+    tail.map(|sample| {
+        if sample.abs() > 0.00001 {
+            sample * coefficient
+        } else {
+            0.
+        }
+    })
+}
+const WAV_SPEC: hound::WavSpec = hound::WavSpec {
+    channels: 2,
+    sample_rate: 44_100,
+    bits_per_sample: 16,
+    sample_format: hound::SampleFormat::Int,
+};
+
+fn render(
+    song: Project,
+    mut write: impl FnMut([[f32; 2]; 4], [f32; 2], f32) -> Result<(), hound::Error>,
+) -> Result<(), hound::Error> {
+    let rate = WAV_SPEC.sample_rate;
+    let frames = (f64::from(rate) * 240. * song.bars as f64 / f64::from(song.bpm)).ceil() as usize;
+    let mut engine = Engine::new(rate);
+    engine.update(Playback {
+        playing: true,
+        arrangement: true,
+        ..Playback::new(song)
+    });
+    for i in 0..frames {
+        let (tracks, mix) = engine.mix_frame();
+        write(tracks, mix, ((frames - i) as f32 / 220.).min(1.))?;
+    }
+    Ok(())
+}
+
+pub fn export(song: Project, path: &Path) -> Result<(), hound::Error> {
+    let mut wav = hound::WavWriter::create(path, WAV_SPEC)?;
+    render(song, |_, mix, fade| {
+        for sample in mix {
+            wav.write_sample((sample * fade * 32767.).round() as i16)?;
+        }
+        Ok(())
+    })?;
+    wav.finalize()
+}
+
+pub fn export_stems(song: &Project, folder: &Path) -> Result<(), hound::Error> {
+    // A new folder avoids replacing earlier exports or mixing stems from different renders.
+    std::fs::create_dir(folder)?;
+    let result = (|| {
+        let mut writers = Vec::new();
+        for (track, name) in TRACKS.iter().enumerate() {
+            writers.push(hound::WavWriter::create(
+                folder.join(format!("{:02}-{name}.wav", track + 1)),
+                WAV_SPEC,
+            )?);
+        }
+        render(song.clone(), |tracks, _, fade| {
+            for (writer, stem) in writers.iter_mut().zip(tracks) {
+                for sample in stem {
+                    writer.write_sample((sample * fade * 32767.).round() as i16)?;
+                }
+            }
+            Ok(())
+        })?;
+        for writer in writers {
+            writer.finalize()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for (i, name) in TRACKS.iter().enumerate() {
+            let _ = std::fs::remove_file(folder.join(format!("{:02}-{name}.wav", i + 1)));
+        }
+        let _ = std::fs::remove_dir(folder);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "lite-enable-live-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn journal_captures_quantized_independent_launches_and_clip_phases() {
+        let mut song = Project::demo();
+        song.bpm = 120;
+        song.clips[0][0].bars = 2;
+        song.clips[0][1].bars = 3;
+        let mut state = Playback {
+            playing: true,
+            recording: true,
+            ..Playback::new(song)
+        };
+        let mut engine = Engine::new(8000);
+        engine.update(state.clone());
+        engine.frame();
+        assert_eq!(engine.recorded_bar.take(), Some([0, 0, 0, 0]));
+        state.scene[2] = 2;
+        state.launch[2] += 1;
+        engine.update(state.clone());
+        for _ in 1..16_000 {
+            engine.frame();
+        }
+        assert_eq!(engine.recorded_bar, None);
+        engine.frame();
+        let captured = engine.recorded_bar.take().unwrap();
+        assert_eq!(captured, [1, 1, placement(2, 0), 0]);
+        state.launch[0] += 1;
+        engine.update(state.clone());
+        for _ in 16_001..=32_000 {
+            engine.frame();
+        }
+        assert_eq!(engine.recorded_bar.take(), Some([0, 2, placement(2, 0), 0]));
+        state.song.bars = 2;
+        state.song.order[1] = captured;
+        state.arrangement = true;
+        state.recording = false;
+        engine.update(state);
+        for _ in 0..=16_000 {
+            engine.frame();
+        }
+        assert_eq!(engine.active, captured);
+        assert_eq!(engine.clip_steps[0], STEPS);
+    }
+
+    #[test]
+    fn legacy_project_migrates_and_new_project_embeds_samples() {
+        let temp = Temp::new();
+        let project = temp.0.join("take.lite-enable-live");
+        let audio = temp.0.join("kick.wav");
+        let mut old = b"LOOPLIGHT1".to_vec();
+        old.extend(120_u16.to_le_bytes());
+        old.extend([0, 1, 2, 0, 100, 80, 70, 60, 0, 0, 0, 1]);
+        let mut old_notes = [0; 256];
+        old_notes[16] = 1;
+        old.extend(old_notes);
+        old.extend([0, 3]);
+        fs::write(&project, old).unwrap();
+        let mut song = Project::load(&project).unwrap();
+        assert_eq!(song.order[1], [placement(3, 0); 4]);
+        assert_eq!(song.clips[0][1].steps[0], 1);
+        assert!(song.mute[3]);
+        assert_eq!(song.preset, [0, 1, 2, 0]);
+        song.preset = [9, 7, 6, 5];
+        let mut writer = hound::WavWriter::create(&audio, WAV_SPEC).unwrap();
+        for _ in 0..50 {
+            writer.write_sample(20_000_i16).unwrap();
+            writer.write_sample(-20_000_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let sample = Sample::load(&audio).unwrap();
+        song.clips[0][1].bars = 3;
+        song.clips[0][1].steps[32] = 1;
+        song.clips[0][1].velocity[32][0] = 43;
+        song.clips[0][1].duration[32][0] = 6;
+        song.clips[0][2].audio = Some(sample.clone());
+        song.order[1] = [placement(0, 0), placement(0, 2), EMPTY, EMPTY];
+        song.drum_samples[0] = Some(sample);
+        song.save(&project).unwrap();
+        fs::remove_file(audio).unwrap();
+        let restored = Project::load(&project).unwrap();
+        assert_eq!(restored.preset, [9, 7, 6, 5]);
+        assert_eq!(restored.sample_count(), 100);
+        assert_eq!(restored.clips[0][1].bars, 3);
+        assert_eq!(restored.clips[0][1].velocity[32][0], 43);
+        assert_eq!(restored.clips[0][1].duration[32][0], 6);
+        assert_eq!(restored.order, song.order);
+        let mut sample_song = restored.clone();
+        sample_song.order[0] = [EMPTY, EMPTY, placement(0, 0), EMPTY];
+        let mut engine = Engine::new(44_100);
+        engine.update(Playback {
+            playing: true,
+            arrangement: true,
+            ..Playback::new(sample_song)
+        });
+        let audio = engine.frame();
+        assert!(audio[0] > 0. && audio[1] < 0.);
+        let mut drum_song = restored;
+        drum_song.order[0] = [placement(0, 0), EMPTY, EMPTY, EMPTY];
+        drum_song.clips[0][0].steps[0] = 1;
+        engine.update(Playback {
+            playing: true,
+            arrangement: true,
+            restart: 1,
+            ..Playback::new(drum_song)
+        });
+        let hit = engine.frame();
+        assert!(hit[0] > 0. && hit[1] < 0.);
+        let mut bytes = fs::read(&project).unwrap();
+        bytes.push(1);
+        fs::write(&project, bytes).unwrap();
+        assert!(Project::load(&project).is_err());
+    }
+
+    #[test]
+    fn rendered_stems_sum_to_mix_with_pcm_rounding() {
+        let temp = Temp::new();
+        let mut song = Project::demo();
+        song.bars = 1;
+        song.order[0] = [placement(2, 0); 4];
+        song.bpm = 240;
+        let mix = temp.0.join("mix.wav");
+        let folder = temp.0.join("stems");
+        export(song.clone(), &mix).unwrap();
+        export_stems(&song, &folder).unwrap();
+        assert!(export_stems(&song, &folder).is_err());
+        let read = |path| {
+            hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<i16>()
+                .map(|s| i32::from(s.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let mix = read(mix);
+        let stems = TRACKS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| read(folder.join(format!("{:02}-{name}.wav", i + 1))))
+            .collect::<Vec<_>>();
+        assert!(stems
+            .iter()
+            .all(|s| s.len() == mix.len() && s.iter().any(|&sample| sample != 0)));
+        assert!(mix
+            .iter()
+            .enumerate()
+            .all(|(i, &sample)| (sample - stems.iter().map(|s| s[i]).sum::<i32>()).abs() <= 2));
+    }
+}
