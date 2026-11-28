@@ -423,6 +423,11 @@ impl Kit {
     }
 }
 
+pub fn drum_fundamental(kit: u8, pad: usize) -> f32 {
+    let kit = KITS[kit as usize];
+    [kit.kick, 176., 2941., 2941., 497., 96., 147., 582.][pad] * kit.tone
+}
+
 fn drum_one_shot(kit: usize, pad: usize, layer: usize, strike: usize) -> DrumHit {
     let kit_number = kit;
     let kit = KITS[kit];

@@ -4,6 +4,7 @@ mod audio;
 mod engine;
 mod instruments;
 mod samples;
+mod studio;
 mod ui;
 
 use engine::{Playback, Project};

@@ -1,7 +1,7 @@
 use crate::engine::{ArrangementBar, Engine, Playback, MAX_BARS};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
-    FromSample, SizedSample,
+    FromSample, Sample as _, SizedSample,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -18,6 +18,8 @@ pub struct Monitor {
     pub jam_count: AtomicUsize,
     pub jam_finished: AtomicU64,
     jam: [AtomicU32; MAX_BARS],
+    pub peak: [[AtomicU32; 2]; 5],
+    pub rms: [[AtomicU32; 2]; 5],
 }
 
 impl Monitor {
@@ -57,10 +59,13 @@ fn stream<T: SizedSample + FromSample<f32>>(
     monitor: Arc<Monitor>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let mut engine = Engine::new(config.sample_rate.0);
+    let config_rate = config.sample_rate.0 as f32;
     let channels = usize::from(config.channels);
     let errors = monitor.clone();
     let mut recording = None;
     let mut count = 0;
+    let mut smooth_rms = [[0_f32; 2]; 5];
+    let mut peak_hold = [[0_f32; 2]; 5];
     device.build_output_stream(
         config,
         move |buffer: &mut [T], _| {
@@ -80,8 +85,17 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 }
                 engine.update(update);
             }
+            let mut peaks = [[0_f32; 2]; 5];
+            let mut sums = [[0_f32; 2]; 5];
+            let count_frames = buffer.len() / channels;
             for frame in buffer.chunks_exact_mut(channels) {
                 let [left, right] = engine.frame();
+                for (t, meter) in engine.meters.iter().enumerate() {
+                    for ch in 0..2 {
+                        peaks[t][ch] = peaks[t][ch].max(meter[ch].abs());
+                        sums[t][ch] += meter[ch] * meter[ch];
+                    }
+                }
                 if let Some((id, bar)) = recording
                     .zip(engine.recorded_bar.take())
                     .filter(|_| count < MAX_BARS)
@@ -102,6 +116,17 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     });
                 }
             }
+            let seconds = count_frames as f32 / config_rate;
+            for t in 0..5 {
+                for ch in 0..2 {
+                    peak_hold[t][ch] = peaks[t][ch].max(peak_hold[t][ch] * (-seconds * 3.).exp());
+                    smooth_rms[t][ch] += (sums[t][ch] / count_frames.max(1) as f32
+                        - smooth_rms[t][ch])
+                        * (1. - (-seconds / 0.3).exp());
+                    monitor.peak[t][ch].store(peak_hold[t][ch].to_bits(), Ordering::Relaxed);
+                    monitor.rms[t][ch].store(smooth_rms[t][ch].sqrt().to_bits(), Ordering::Relaxed);
+                }
+            }
             monitor.clip_steps.store(
                 engine
                     .clip_steps
@@ -115,6 +140,109 @@ fn stream<T: SizedSample + FromSample<f32>>(
             monitor.step.store(engine.position, Ordering::Relaxed);
         },
         move |_| errors.failed.store(true, Ordering::Relaxed),
+        None,
+    )
+}
+
+pub struct Capture {
+    _stream: cpal::Stream,
+    frames: Arc<std::sync::Mutex<Vec<[i16; 2]>>>,
+    rate: u32,
+    failed: Arc<AtomicBool>,
+}
+
+impl Capture {
+    pub fn start() -> Result<Self, String> {
+        let input = cpal::default_host()
+            .default_input_device()
+            .ok_or("No default audio input")?;
+        let supported = input.default_input_config().map_err(|e| e.to_string())?;
+        let config = supported.config();
+        let rate = config.sample_rate.0;
+        if !(8000..=192000).contains(&rate) || config.channels == 0 {
+            return Err("Unsupported input configuration".into());
+        }
+        let frames = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+            rate as usize * 16,
+        )));
+        let failed = Arc::new(AtomicBool::new(false));
+        let build = |kind| match kind {
+            cpal::SampleFormat::F32 => {
+                capture_stream::<f32>(&input, &config, frames.clone(), failed.clone())
+            }
+            cpal::SampleFormat::F64 => {
+                capture_stream::<f64>(&input, &config, frames.clone(), failed.clone())
+            }
+            cpal::SampleFormat::I16 => {
+                capture_stream::<i16>(&input, &config, frames.clone(), failed.clone())
+            }
+            cpal::SampleFormat::I32 => {
+                capture_stream::<i32>(&input, &config, frames.clone(), failed.clone())
+            }
+            cpal::SampleFormat::U16 => {
+                capture_stream::<u16>(&input, &config, frames.clone(), failed.clone())
+            }
+            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+        };
+        let stream = build(supported.sample_format()).map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self {
+            _stream: stream,
+            frames,
+            rate,
+            failed,
+        })
+    }
+    pub fn elapsed(&self) -> f32 {
+        self.frames
+            .try_lock()
+            .map_or(0., |frames| frames.len() as f32 / self.rate as f32)
+    }
+    pub fn finish(self) -> Result<crate::samples::Sample, String> {
+        drop(self._stream);
+        let mut frames = self
+            .frames
+            .lock()
+            .map_err(|_| "Input capture interrupted")?;
+        if frames.is_empty() {
+            return Err(if self.failed.load(Ordering::Relaxed) {
+                "Input device stopped"
+            } else {
+                "No input frames captured"
+            }
+            .into());
+        }
+        Ok(crate::samples::Sample::recorded(
+            self.rate,
+            std::mem::take(&mut *frames),
+        ))
+    }
+}
+fn capture_stream<T: SizedSample>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    frames: Arc<std::sync::Mutex<Vec<[i16; 2]>>>,
+    failed: Arc<AtomicBool>,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    i16: FromSample<T>,
+{
+    let channels = usize::from(config.channels);
+    let limit = config.sample_rate.0 as usize * 16;
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            if let Ok(mut frames) = frames.try_lock() {
+                let left = limit.saturating_sub(frames.len());
+                frames.extend(data.chunks_exact(channels).take(left).map(|frame| {
+                    [
+                        i16::from_sample(frame[0]),
+                        i16::from_sample(frame.get(1).copied().unwrap_or(frame[0])),
+                    ]
+                }));
+            }
+        },
+        move |_| failed.store(true, Ordering::Relaxed),
         None,
     )
 }

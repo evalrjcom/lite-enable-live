@@ -88,6 +88,87 @@ impl Sample {
             frames: frames.into(),
         })
     }
+    pub fn recorded(rate: u32, frames: Vec<[i16; 2]>) -> Self {
+        Self {
+            name: "Recorded take".into(),
+            rate,
+            frames: frames.into(),
+        }
+    }
+    pub fn slice(&self, start: f32, end: f32, fade: f32) -> Option<Self> {
+        if !start.is_finite()
+            || !end.is_finite()
+            || !fade.is_finite()
+            || start < 0.
+            || end <= start
+            || fade < 0.
+        {
+            return None;
+        }
+        let lo = (start * self.rate as f32).round() as usize;
+        let hi = ((end * self.rate as f32).round() as usize).min(self.frames.len());
+        let mut frames = self.frames.get(lo..hi)?.to_vec();
+        if frames.is_empty() {
+            return None;
+        }
+        let fade = (fade * self.rate as f32).min(frames.len() as f32 * 0.5);
+        if fade > 0. {
+            let last = frames.len() - 1;
+            for (index, frame) in frames.iter_mut().enumerate() {
+                let gain = (index.min(last - index) as f32 / fade).min(1.);
+                *frame = frame.map(|x| (f32::from(x) * gain).round() as i16);
+            }
+        }
+        Some(Self {
+            name: self.name.clone(),
+            rate: self.rate,
+            frames: frames.into(),
+        })
+    }
+    // Compare repeated waveform cycles on the body of an isolated hit.
+    pub fn pitch(&self) -> Option<f32> {
+        let stride = (self.rate as usize / 4000).max(1);
+        let rate = self.rate as f32 / stride as f32;
+        let from = (self.rate as usize / 40).min(self.frames.len() / 6);
+        let frames: Vec<f32> = self
+            .frames
+            .iter()
+            .skip(from)
+            .step_by(stride)
+            .take((rate * 0.14) as usize)
+            .map(|v| (f32::from(v[0]) + f32::from(v[1])) / 65536.)
+            .collect();
+        let low = (rate / 1200.).ceil() as usize;
+        let high = ((rate / 30.) as usize).min(frames.len() / 3);
+        if high <= low + 2 {
+            return None;
+        }
+        let scores: Vec<f32> = (low..=high)
+            .map(|lag| {
+                let (a, b, c) = frames[..frames.len() - lag]
+                    .iter()
+                    .zip(&frames[lag..])
+                    .fold((0., 0., 0.), |(a, b, c), (&x, &y)| {
+                        (a + x * y, b + x * x, c + y * y)
+                    });
+                if b * c > 0.0000001 {
+                    a / (b * c).sqrt()
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        let peak = scores.iter().copied().fold(0_f32, f32::max);
+        if peak < 0.78 {
+            return None;
+        }
+        let i = (1..scores.len() - 1).find(|&i| {
+            scores[i] > peak * 0.90 && scores[i] >= scores[i - 1] && scores[i] > scores[i + 1]
+        })?;
+        let (a, b, c) = (scores[i - 1], scores[i], scores[i + 1]);
+        let refinement = (0.5 * (a - c) / (a - 2. * b + c)).clamp(-0.5, 0.5);
+        Some((rate / (low as f32 + i as f32 + refinement)).clamp(30., 1200.))
+    }
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -150,4 +231,27 @@ pub fn read<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     input.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    #[test]
+    fn stable_hit_pitch_and_fades() {
+        let rate = 48_000;
+        let frames = (0..rate / 4)
+            .map(|i| {
+                let value = (f32::sin(std::f32::consts::TAU * 110. * i as f32 / rate as f32)
+                    * 12000.) as i16;
+                [value; 2]
+            })
+            .collect();
+        let sample = Sample::recorded(rate, frames);
+        assert!((sample.pitch().unwrap() - 110.).abs() < 1.);
+        let cut = sample.slice(0.05, 0.15, 0.01).unwrap();
+        assert_eq!(cut.len(), 4800);
+        assert_eq!(cut.frames[0], [0; 2]);
+        assert_eq!(cut.frames[4799], [0; 2]);
+        assert!(sample.slice(f32::NAN, 0.15, 0.01).is_none());
+    }
 }
