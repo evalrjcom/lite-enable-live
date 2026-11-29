@@ -311,12 +311,30 @@ pub struct Playback {
     pub restart: u64,
     pub recording: bool,
     pub keys: u64,
+    pub midi_notes: [u8; 128],
+    pub pitch_bend: i16,
+    pub modulation: u8,
     pub key_base: u8,
     pub key_track: usize,
     pub key_preset: Option<u8>,
     pub solo: u8,
 }
 impl Playback {
+    pub fn held_notes(&self) -> u128 {
+        let hardware = self
+            .midi_notes
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (note, &vel)| {
+                if vel == 0 {
+                    mask
+                } else {
+                    mask | 1_u128 << note
+                }
+            });
+        hardware | (u128::from(self.keys) << self.key_base)
+    }
+
     pub fn new(song: Project) -> Self {
         Self {
             song,
@@ -324,6 +342,9 @@ impl Playback {
             launch: [0; 4],
             recording: false,
             keys: 0,
+            midi_notes: [0; 128],
+            pitch_bend: 0,
+            modulation: 0,
             key_base: 48,
             key_track: 2,
             key_preset: None,
@@ -369,8 +390,8 @@ pub struct Engine {
     last_tracks: [[f32; 2]; 4],
     track_tails: [[f32; 2]; 4],
     pub position: usize,
-    keyboard: [Voice; 64],
-    keyboard_mask: u64,
+    keyboard: [Voice; 128],
+    keyboard_mask: u128,
     automation: [f32; 13],
     pub meters: [[f32; 2]; 5],
     echo: Vec<[[f32; 2]; 4]>,
@@ -398,7 +419,7 @@ impl Engine {
             last_tracks: [[0.; 2]; 4],
             track_tails: [[0.; 2]; 4],
             position: 0,
-            keyboard: [Voice::default(); 64],
+            keyboard: [Voice::default(); 128],
             keyboard_mask: 0,
             automation: [1.; 13],
             meters: [[0.; 2]; 5],
@@ -432,21 +453,27 @@ impl Engine {
             .current
             .key_preset
             .unwrap_or(self.current.song.preset[old_track]);
-        let previous = if patch == old_patch
-            && self.current.key_base == state.key_base
-            && self.current.key_track == state.key_track
-        {
+        let previous = if patch == old_patch && self.current.key_track == state.key_track {
             self.keyboard_mask
         } else {
             0
         };
+        let held_notes = state.held_notes();
+        let pitch = 2_f32.powf(f32::from(state.pitch_bend.clamp(-8192, 8191)) / (8192. * 6.));
+        let modulation = f32::from(state.modulation.min(127)) / 127.;
         for (note, voice) in self.keyboard.iter_mut().enumerate() {
-            let held = state.keys & (1 << note) != 0;
+            let held = held_notes & (1 << note) != 0;
             let was_held = previous & (1 << note) != 0;
             if held && !was_held {
-                let hz = 440. * 2_f32.powf((f32::from(state.key_base) + note as f32 - 69.) / 12.);
+                let hz = 440. * 2_f32.powf((note as f32 - 69.) / 12.);
+                let velocity = f32::from(if state.midi_notes[note] != 0 {
+                    state.midi_notes[note]
+                } else {
+                    108
+                }) / 127.;
                 *voice = Voice {
-                    synth: Synth::new(track, patch, hz, self.rate, 60., 0.85),
+                    gain: velocity,
+                    synth: Synth::new(track, patch, hz, self.rate, 60., velocity),
                     preset: patch,
                     gate: 60.,
                     length: 60.,
@@ -459,8 +486,11 @@ impl Engine {
                 voice.length =
                     voice.age + Synth::release(self.current.key_track.max(1), voice.preset);
             }
+            if voice.age < voice.length {
+                voice.synth.set_expression(pitch, modulation);
+            }
         }
-        self.keyboard_mask = state.keys;
+        self.keyboard_mask = held_notes;
         self.current = state;
     }
     pub fn scene_mask(&self) -> usize {
@@ -765,8 +795,8 @@ impl Engine {
             self.last_tracks[track] = tracks[track];
         }
         let key_track = self.current.key_track.max(1);
-        if !song.mute[key_track]
-            && (self.current.solo == 0 || self.current.solo & (1 << key_track) != 0)
+        let keyboard_audible = !song.mute[key_track]
+            && (self.current.solo == 0 || self.current.solo & (1 << key_track) != 0);
         {
             for voice in &mut self.keyboard {
                 if voice.age >= voice.length {
@@ -777,9 +807,11 @@ impl Engine {
                         .synth
                         .frame(self.bank, key_track, voice.preset, voice.age, voice.gate);
                 voice.age += 1. / self.rate;
-                for ch in 0..2 {
-                    tracks[key_track][ch] +=
-                        frame[ch] * 0.50 * song.volume[key_track] as f32 / 100.;
+                if keyboard_audible {
+                    for ch in 0..2 {
+                        tracks[key_track][ch] +=
+                            frame[ch] * voice.gain * 0.58 * song.volume[key_track] as f32 / 100.;
+                    }
                 }
             }
         }
@@ -1052,22 +1084,47 @@ mod tests {
     }
 
     #[test]
+    fn midi_uses_absolute_pitch_and_expressive_velocity() {
+        let mut playback = Playback::new(Project::blank());
+        playback.midi_notes[36] = 64;
+        playback.keys = 1;
+        assert_eq!(playback.held_notes(), 1_u128 << 36 | 1_u128 << 48);
+        let mut plain = Engine::new(8000);
+        let mut expressive = Engine::new(8000);
+        plain.update(playback.clone());
+        expressive.update(playback.clone());
+        assert_eq!(plain.keyboard[36].gain, 64. / 127.);
+        for _ in 0..256 {
+            assert_eq!(plain.frame(), expressive.frame());
+        }
+        playback.pitch_bend = 8191;
+        playback.modulation = 127;
+        expressive.update(playback.clone());
+        assert!((0..256).any(|_| plain.frame() != expressive.frame()));
+        playback.key_base = 60;
+        playback.keys = 0;
+        expressive.update(playback);
+        assert_eq!(expressive.keyboard_mask, 1_u128 << 36);
+        assert_eq!(expressive.keyboard[36].gate, 60.);
+    }
+
+    #[test]
     fn keyboard_override_revoices_held_notes_without_editing_track_preset() {
         let mut state = Playback::new(Project::blank());
         let mut engine = Engine::new(8000);
         state.keys = 1;
         engine.update(state.clone());
-        assert_eq!(engine.keyboard[0].preset, 0);
+        assert_eq!(engine.keyboard[48].preset, 0);
         state.key_preset = Some(3);
         engine.update(state.clone());
-        assert_eq!(engine.keyboard[0].preset, 3);
+        assert_eq!(engine.keyboard[48].preset, 3);
         assert_eq!(engine.current.song.preset[2], 0);
         for _ in 0..400 {
             engine.frame();
         }
         state.keys = 0;
         engine.update(state);
-        assert!(engine.keyboard[0].length < 1.);
+        assert!(engine.keyboard[48].length < 1.);
     }
 
     #[test]

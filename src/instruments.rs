@@ -155,6 +155,8 @@ pub struct Synth {
     breath: f32,
     rng: u32,
     increment: [f32; 5],
+    pitch_delta: f32,
+    modulation: f32,
     bands: [usize; 5],
     low: f32,
     high: f32,
@@ -189,6 +191,16 @@ impl Synth {
     }
     pub fn release(track: usize, index: u8) -> f32 {
         patch(track, index).release
+    }
+
+    pub fn set_expression(&mut self, pitch: f32, modulation: f32) {
+        if self.pitch_delta != pitch - 1. || self.modulation != modulation {
+            self.pitch_delta = pitch - 1.;
+            self.modulation = modulation;
+            self.bands = self
+                .increment
+                .map(|step| wavetable_band((step * pitch * 1.03).min(0.46)));
+        }
     }
 
     pub fn frame(
@@ -236,11 +248,14 @@ impl Synth {
         let root = read(4, Sine) * texture.sub;
         let mid = (a + b) * 0.5 + layer + character + root + air;
         let side = ((a - b) * (0.42 + life * 0.06) + character * 0.12) * p.width;
-        let brightness = (color * color * 0.91 + 0.045 * (1. + life)).min(1.);
+        let brightness =
+            (color * color * 0.91 + 0.045 * (1. + life) + self.modulation * 0.35).min(1.);
         let cutoff = self.low + (self.high - self.low) * brightness;
-        let vibrato = 1. + life * texture.vibrato * (t * 4.).min(1.);
+        let vibrato = 1.
+            + self.pitch_delta
+            + life * (texture.vibrato * (t * 4.).min(1.) + self.modulation * 0.009);
         for (phase, step) in self.phase.iter_mut().zip(self.increment) {
-            *phase = (*phase + step * vibrato).fract();
+            *phase = (*phase + (step * vibrato).min(0.46)).fract();
         }
         array::from_fn(|ch| {
             let stereo = mid + if ch == 0 { side } else { -side };

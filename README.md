@@ -22,6 +22,18 @@ Windows source builds require Rust MSVC and Visual Studio C++ Build Tools. The r
 - **Drum tuning.** Open **Drum tuning**, choose a project root, then select a pad and assign a natural-minor degree or bypass. Built-in sounds use the kit’s tuning. Imported drum WAVs are analyzed for stable pitch on import, and a manual source-note override is available. Tuning changes the playback speed of that pad, so it also changes the duration.
 - **Keyboard and chords.** Open **Keyboard** to play with the mouse or with the QWERTY, home, and bottom rows from **Q through /** for white keys. **1–9** play the first nine black keys. Pick a synth track, select a keyboard-only preset, or shift octave. Each C key shows its octave. Choose **Dock keyboard** to play from the bottom of the launcher or mixer, and **Hide dock** to collapse it. The keyboard lists the held notes and identifies triads, sixths, sevenths, ninths, added ninths, suspended chords and inversions. Progression buttons fill the selected scene’s Chords clip in the project’s natural-minor key.
 
+### MIDI performance
+
+Open **Keyboard**, click **MIDI**, and choose the input port by number.
+Use **0** to disconnect. Hardware notes use their incoming pitch and
+velocity, even with the keyboard view closed. The dock and full keyboard
+show the chord formed by held hardware and computer keys.
+
+The hardware pitch wheel bends up to two semitones in either direction.
+The modulation wheel (CC1) adds vibrato and brightness. The on-screen
+**Pitch** and **Mod** controls work by click and drag. Pitch returns to
+center when released and Mod stays where you leave it.
+
 ## Projects and export
 
 Older Looplight projects are accepted. New projects use the `.lite-enable-live` extension. **Mix WAV** exports a stereo mix, and **Stems** exports four aligned stereo WAVs. The console’s solo switches are live audition controls. Project mute, levels, routing, echo and automation are used for rendering.

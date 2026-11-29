@@ -30,12 +30,16 @@ pub fn key_note(key: u8) -> Option<u8> {
 }
 
 pub fn chord(mask: u64, base: u8) -> Option<String> {
+    chord_notes(u128::from(mask), base)
+}
+
+pub fn chord_notes(mask: u128, base: u8) -> Option<String> {
     if mask == 0 {
         return None;
     }
     let bass = ((u32::from(base) + mask.trailing_zeros()) % 12) as u8;
     let mut pitches = 0_u16;
-    for note in 0..64 {
+    for note in 0..128 {
         if mask & (1 << note) != 0 {
             pitches |= 1 << ((base as usize + note) % 12);
         }
@@ -83,8 +87,8 @@ pub fn chord(mask: u64, base: u8) -> Option<String> {
     None
 }
 
-pub fn note_labels(mask: u64, base: u8) -> String {
-    (0..64)
+pub fn note_labels(mask: u128, base: u8) -> String {
+    (0..128)
         .filter(|&note| mask & (1 << note) != 0)
         .map(|note| {
             let midi = usize::from(base) + note;

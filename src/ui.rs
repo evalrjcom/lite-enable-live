@@ -1,3 +1,4 @@
+use crate::midi;
 use crate::{audio::Capture, studio};
 use crate::{
     audio::Monitor,
@@ -66,6 +67,8 @@ struct Ui {
     typing: u64,
     mouse_note: Option<u8>,
     keyboard_drag: bool,
+    wheel_drag: Option<bool>,
+    midi_input: Option<midi::Input>,
     capture: Option<(Capture, usize, usize)>,
     tuning_pad: usize,
     automation_channel: usize,
@@ -118,6 +121,9 @@ impl Ui {
         self.checkpoint();
         self.playback = Playback {
             restart: self.playback.restart.wrapping_add(1),
+            midi_notes: self.playback.midi_notes,
+            pitch_bend: self.playback.pitch_bend,
+            modulation: self.playback.modulation,
             ..Playback::new(song)
         };
         self.track = 0;
@@ -807,6 +813,61 @@ impl Ui {
         self.publish();
     }
 
+    fn choose_midi_input(&mut self) {
+        let (input, ports) = match midi::Input::ports() {
+            Ok(ports) => ports,
+            Err(error) => {
+                self.status = format!("MIDI unavailable: {error}");
+                return;
+            }
+        };
+        if ports.is_empty() && self.midi_input.is_none() {
+            self.status = "No MIDI input found. Connect a controller and click MIDI again.".into();
+            return;
+        }
+        let mut prompt = String::from("Choose a MIDI input by number (0 disconnects)");
+        for (i, (_, name)) in ports.iter().enumerate() {
+            prompt.push_str(&format!("\n{}  {name}", i + 1));
+        }
+        let Some(value) = dialog::input_default(&prompt, if ports.is_empty() { "0" } else { "1" })
+        else {
+            return;
+        };
+        match value.trim().parse::<usize>() {
+            Ok(0) => {
+                self.midi_input = None;
+                self.status = "MIDI disconnected".into();
+            }
+            Ok(n) if n <= ports.len() => match midi::Input::connect(input, &ports[n - 1].0) {
+                Ok(connection) => {
+                    self.midi_input = Some(connection);
+                    self.status = format!("MIDI input · {}", ports[n - 1].1);
+                }
+                Err(error) => {
+                    self.status = format!("MIDI connection failed: {error}");
+                    return;
+                }
+            },
+            _ => {
+                self.status = "Choose a listed MIDI input number".into();
+                return;
+            }
+        }
+        self.playback.midi_notes = [0; 128];
+        self.playback.pitch_bend = 0;
+        self.playback.modulation = 0;
+        self.publish();
+    }
+
+    fn move_wheel(&mut self, pitch: bool, x: i32) {
+        if pitch {
+            self.playback.pitch_bend = ((x - 667) * 205).clamp(-8192, 8191) as i16;
+        } else {
+            self.playback.modulation = ((x - 730) * 127 / 78).clamp(0, 127) as u8;
+        }
+        self.publish();
+    }
+
     fn keyboard_click(&mut self, x: i32, y: i32, right: bool) -> bool {
         let top = self.keyboard_top();
         if let Some((choice, _)) = self.keyboard_menu.take() {
@@ -840,6 +901,12 @@ impl Ui {
                 x if (preset..preset + preset_width).contains(&x) => {
                     self.keyboard_menu = Some((KeyboardChoice::Preset, self.keyboard_preset()));
                 }
+                623..=711 | 725..=813 => {
+                    let pitch = x < 715;
+                    self.wheel_drag = Some(pitch);
+                    self.move_wheel(pitch, x);
+                }
+                824..=886 => self.choose_midi_input(),
                 895..=1017 => {
                     let expanded = self.view == 2;
                     self.keyboard_docked = expanded;
@@ -1163,7 +1230,7 @@ impl Ui {
     fn paint_keyboard(&self) {
         let top = self.keyboard_top();
         let (y, height, black_height) = self.keyboard_bounds();
-        let held = self.playback.keys;
+        let held = self.playback.held_notes();
         let base = self.playback.key_base;
         let track = self.playback.key_track;
         let quiet = 0x202936;
@@ -1247,7 +1314,7 @@ impl Ui {
                 Align::Center,
             );
         }
-        let detected = studio::chord(held, base);
+        let detected = studio::chord_notes(held, 0);
         let chord = match &detected {
             Some(name) => name.as_str(),
             None if held.count_ones() > 1 => "Unrecognized",
@@ -1266,6 +1333,41 @@ impl Ui {
             true,
             Align::Center,
         );
+        for (x, label, position, value) in [
+            (
+                623,
+                "Pitch",
+                (f32::from(self.playback.pitch_bend) + 8192.) / 16384.,
+                format!("{:+.1}", f32::from(self.playback.pitch_bend) / 4096.),
+            ),
+            (
+                725,
+                "Mod",
+                f32::from(self.playback.modulation) / 127.,
+                format!("{}%", u16::from(self.playback.modulation) * 100 / 127),
+            ),
+        ] {
+            rounded(x, top - 1, 88, 34, 6, quiet);
+            text(label, x + 6, top + 1, 37, 14, 11, DIM, false, Align::Left);
+            text(&value, x + 38, top + 1, 44, 14, 11, INK, true, Align::Right);
+            rect(x + 6, top + 23, 76, 2, 0x415060);
+            rect(
+                x + 5 + (position * 74.).round() as i32,
+                top + 19,
+                5,
+                10,
+                MINT,
+            );
+        }
+        button(
+            "MIDI",
+            824,
+            top - 1,
+            62,
+            34,
+            quiet,
+            if self.midi_input.is_some() { MINT } else { INK },
+        );
         text(
             if self.view == 2 {
                 "Dock keyboard"
@@ -1282,7 +1384,7 @@ impl Ui {
             Align::Right,
         );
         if self.view == 2 {
-            let notes = studio::note_labels(held, base);
+            let notes = studio::note_labels(held, 0);
             text(
                 if notes.is_empty() {
                     "Play with your mouse or typing keys"
@@ -1308,7 +1410,7 @@ impl Ui {
                 y,
                 27,
                 height,
-                if (held >> note) & 1 != 0 {
+                if (held >> (base + note)) & 1 != 0 {
                     MINT
                 } else {
                     0xe2e7ea
@@ -1319,7 +1421,7 @@ impl Ui {
                 y + height - 4,
                 25,
                 3,
-                if (held >> note) & 1 != 0 {
+                if (held >> (base + note)) & 1 != 0 {
                     0x4f9e89
                 } else {
                     0xa3aebb
@@ -1363,7 +1465,7 @@ impl Ui {
                 y,
                 18,
                 black_height,
-                if (held >> note) & 1 != 0 {
+                if (held >> (base + note)) & 1 != 0 {
                     0x308363
                 } else {
                     BG
@@ -1374,7 +1476,7 @@ impl Ui {
                 y + 2,
                 14,
                 2,
-                if (held >> note) & 1 != 0 {
+                if (held >> (base + note)) & 1 != 0 {
                     MINT
                 } else {
                     0x384352
@@ -2526,6 +2628,8 @@ pub fn attach(
         typing: 0,
         mouse_note: None,
         keyboard_drag: false,
+        wheel_drag: None,
+        midi_input: None,
         capture: None,
         tuning_pad: 0,
         automation_channel: 0,
@@ -2603,6 +2707,21 @@ pub fn attach(
             let Ok(mut state) = input.try_borrow_mut() else {
                 return false;
             };
+            if let Some(pitch) = state.wheel_drag {
+                if event == Event::Released {
+                    state.wheel_drag = None;
+                    if pitch {
+                        state.playback.pitch_bend = 0;
+                        state.publish();
+                    }
+                } else {
+                    let (x, _) = Canvas::new(widget, state.canvas_height())
+                        .point(app::event_x(), app::event_y());
+                    state.move_wheel(pitch, x);
+                }
+                widget.redraw();
+                return true;
+            }
             if !state.keyboard_enabled() || !state.keyboard_drag {
                 return false;
             }
@@ -2625,6 +2744,9 @@ pub fn attach(
             if let Ok(mut state) = input.try_borrow_mut() {
                 state.preset_menu = None;
                 state.keyboard_menu = None;
+                if state.wheel_drag.take() == Some(true) {
+                    state.playback.pitch_bend = 0;
+                }
                 widget.redraw();
                 state.typing = 0;
                 state.mouse_note = None;
@@ -2715,6 +2837,30 @@ pub fn attach(
         _ => false,
     });
     let _ = frame.take_focus();
+    let midi_state = state.clone();
+    let mut midi_frame = frame.clone();
+    app::add_timeout3(0.008, move |handle| {
+        if let Ok(mut ui) = midi_state.try_borrow_mut() {
+            let Ui {
+                midi_input,
+                playback,
+                ..
+            } = &mut *ui;
+            if let Some(input) = midi_input {
+                if input.read(
+                    &mut playback.midi_notes,
+                    &mut playback.pitch_bend,
+                    &mut playback.modulation,
+                ) {
+                    ui.publish();
+                    if ui.keyboard_enabled() {
+                        midi_frame.redraw();
+                    }
+                }
+            }
+        }
+        app::repeat_timeout3(0.008, handle);
+    });
     app::add_timeout3(0.04, move |handle| {
         if let Ok(mut state) = state.try_borrow_mut() {
             let limit = state
