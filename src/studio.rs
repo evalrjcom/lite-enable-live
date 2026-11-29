@@ -33,14 +33,23 @@ pub fn chord(mask: u64, base: u8) -> Option<String> {
     if mask == 0 {
         return None;
     }
-    let bass = (base + mask.trailing_zeros() as u8) % 12;
+    let bass = ((u32::from(base) + mask.trailing_zeros()) % 12) as u8;
     let mut pitches = 0_u16;
     for note in 0..64 {
         if mask & (1 << note) != 0 {
             pitches |= 1 << ((base as usize + note) % 12);
         }
     }
-    let shapes: [(&str, &[u8]); 13] = [
+    let shapes: &[(&str, &[u8])] = &[
+        ("maj9", &[0, 2, 4, 7, 11]),
+        ("9", &[0, 2, 4, 7, 10]),
+        ("m9", &[0, 2, 3, 7, 10]),
+        ("6/9", &[0, 2, 4, 7, 9]),
+        ("add9", &[0, 2, 4, 7]),
+        ("m(add9)", &[0, 2, 3, 7]),
+        ("6", &[0, 4, 7, 9]),
+        ("m6", &[0, 3, 7, 9]),
+        ("7sus4", &[0, 5, 7, 10]),
         ("maj7", &[0, 4, 7, 11]),
         ("7", &[0, 4, 7, 10]),
         ("m7", &[0, 3, 7, 10]),
@@ -57,7 +66,7 @@ pub fn chord(mask: u64, base: u8) -> Option<String> {
     ];
     for i in 0..12 {
         let root = (bass + i) % 12;
-        for (name, tones) in shapes {
+        for &(name, tones) in shapes {
             let bits = tones
                 .iter()
                 .fold(0, |bits, &tone| bits | (1 << ((root + tone) % 12)));
@@ -72,6 +81,17 @@ pub fn chord(mask: u64, base: u8) -> Option<String> {
         }
     }
     None
+}
+
+pub fn note_labels(mask: u64, base: u8) -> String {
+    (0..64)
+        .filter(|&note| mask & (1 << note) != 0)
+        .map(|note| {
+            let midi = usize::from(base) + note;
+            format!("{}{}", NOTES[midi % 12], midi as i32 / 12 - 1)
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ")
 }
 
 pub fn progression(index: usize) -> Clip {
@@ -234,6 +254,15 @@ mod tests {
         assert_eq!(key_note(b'9'), Some(20));
         assert_eq!(chord(1 | 1 << 4 | 1 << 7, 48).as_deref(), Some("C"));
         assert_eq!(chord(1 | 1 << 3 | 1 << 8, 52).as_deref(), Some("C/E"));
+        assert_eq!(
+            chord(1 | 1 << 4 | 1 << 7 | 1 << 14, 48).as_deref(),
+            Some("Cadd9")
+        );
+        assert_eq!(
+            chord(1 | 1 << 4 | 1 << 7 | 1 << 10 | 1 << 14, 48).as_deref(),
+            Some("C9")
+        );
+        assert_eq!(note_labels(1 | 1 << 1 | 1 << 12, 48), "C3  ·  C#3  ·  C4");
     }
     #[test]
     fn tuning_and_format() {

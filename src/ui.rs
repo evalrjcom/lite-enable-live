@@ -11,7 +11,6 @@ use fltk::{
     app, dialog, draw,
     enums::{Align, Color, Event, Font, Key},
     frame::Frame,
-    menu::MenuItem,
     prelude::*,
 };
 use std::{
@@ -43,7 +42,8 @@ struct Ui {
     tuning_pad: usize,
     automation_channel: usize,
     arrangement_copy: Option<(u8, u8, u8)>,
-    instrument_menus: [MenuItem; 4],
+    preset_menu: Option<usize>,
+    live_chord: u64,
     track: usize,
     scene: usize,
     status: String,
@@ -669,7 +669,108 @@ impl Ui {
             clip.velocity[step][lane] = (1 + (x - 880) * 126 / 151) as u8;
         }
     }
+    fn set_preset(&mut self, preset: usize) {
+        if usize::from(self.playback.song.preset[self.track]) != preset {
+            self.checkpoint();
+            self.playback.song.preset[self.track] = preset as u8;
+            self.publish();
+        }
+    }
+
+    fn toggle_track_mix(&mut self, track: usize, solo: bool) {
+        if solo {
+            self.playback.solo ^= 1 << track;
+        } else {
+            self.checkpoint();
+            self.playback.song.mute[track] ^= true;
+        }
+        self.publish();
+    }
+
+    fn paint_track_mix(&self, track: usize, x: i32, y: i32, h: i32) {
+        for (i, (label, on)) in [
+            ("M", self.playback.song.mute[track]),
+            ("S", self.playback.solo & (1 << track) != 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fill = if on {
+                if i == 0 {
+                    0xe98475
+                } else {
+                    0xf5c164
+                }
+            } else {
+                TILE
+            };
+            button(
+                label,
+                x + i as i32 * 24,
+                y,
+                21,
+                h,
+                fill,
+                if on { BG } else { DIM },
+            );
+        }
+    }
+
+    fn launcher_chord(&self) -> Option<String> {
+        if self.playback.playing {
+            return studio::chord(self.live_chord, 48);
+        }
+        let clip = &self.playback.song.clips[self.scene][2];
+        if clip.audio.is_some() {
+            return None;
+        }
+        let at = |step: usize| {
+            let mask = engine::SCALE
+                .iter()
+                .enumerate()
+                .filter(|(lane, _)| clip.steps[step] & (1 << lane) != 0)
+                .fold(0, |mask, (_, degree)| mask | 1_u64 << degree);
+            studio::chord(mask, 48 + self.playback.song.studio.key)
+        };
+        if self.track == 2 {
+            if let Some((step, _)) = self.note {
+                return at(step);
+            }
+        }
+        let start = if self.track == 2 {
+            self.clip_page * STEPS
+        } else {
+            0
+        };
+        let end = (start + STEPS).min(usize::from(clip.bars) * STEPS);
+        (start..end).find_map(at)
+    }
+
     fn click(&mut self, x: i32, y: i32, right: bool) {
+        if self.preset_menu.take().is_some() {
+            if !right && (880..1032).contains(&x) && y >= 436 {
+                let row = ((y - 436) / 22) as usize;
+                if row < BANKS[self.track].len() {
+                    self.set_preset(row);
+                }
+            }
+            return;
+        }
+        if self.view == 0 && (117..146).contains(&y) && (176..1032).contains(&x) {
+            let column = ((x - 176) / 216) as usize;
+            let within = (x - 176) % 216;
+            if (147..168).contains(&within) || (171..192).contains(&within) {
+                self.toggle_track_mix(column, within >= 171);
+                return;
+            }
+        }
+        if self.view == 0
+            && (649..745).contains(&y)
+            && ((92..113).contains(&x) || (116..137).contains(&x))
+        {
+            self.toggle_track_mix(((y - 649) / 24) as usize, x >= 116);
+            return;
+        }
         if (66..97).contains(&y) && (535..1035).contains(&x) {
             let target = match x {
                 535..=647 => 1,
@@ -754,21 +855,12 @@ impl Ui {
         } else if (880..1032).contains(&x) && (385..563).contains(&y) {
             match y {
                 406..=434 => {
-                    let bank = BANKS[self.track];
-                    let current = self.playback.song.preset[self.track] as usize;
-                    let choice = if right {
-                        Some((current + bank.len() - 1) % bank.len())
+                    let current = usize::from(self.playback.song.preset[self.track]);
+                    if right {
+                        let count = BANKS[self.track].len();
+                        self.set_preset((current + count - 1) % count);
                     } else {
-                        let x = app::event_x_root() - x + 880;
-                        let y = app::event_y_root() - y + 435;
-                        self.instrument_menus[self.track]
-                            .popup(x, y)
-                            .and_then(|item| item.label())
-                            .and_then(|label| bank.iter().position(|&name| name == label))
-                    };
-                    if let Some(selected) = choice.filter(|&selected| selected != current) {
-                        self.checkpoint();
-                        self.playback.song.preset[self.track] = selected as u8;
+                        self.preset_menu = Some(current);
                     }
                 }
                 448..=465 => {
@@ -1134,9 +1226,26 @@ impl Ui {
             button(TRACKS[self.playback.key_track], 28, 136, 206, 30, TILE, INK);
             button("Octave −", 250, 136, 103, 30, TILE, INK);
             button("Octave +", 364, 136, 101, 30, TILE, INK);
-            let chord = studio::chord(self.playback.keys, self.playback.key_base)
-                .unwrap_or("Play a chord".into());
-            text(&chord, 28, 184, 990, 48, 34, MINT, true, Align::Left);
+            let held = self.playback.keys;
+            let chord = studio::chord(held, self.playback.key_base).unwrap_or_else(|| {
+                if held.count_ones() < 2 {
+                    "Play a chord".into()
+                } else {
+                    "No recognized chord".into()
+                }
+            });
+            text(&chord, 28, 184, 510, 48, 34, MINT, true, Align::Left);
+            text(
+                &studio::note_labels(held, self.playback.key_base),
+                450,
+                184,
+                568,
+                48,
+                14,
+                DIM,
+                false,
+                Align::Right,
+            );
             for (i, &k) in studio::WHITE_KEYS.iter().enumerate() {
                 let note = (i / 7 * 12) as u8 + studio::WHITE_NOTES[i % 7];
                 let x = 28 + i as i32 * 29;
@@ -1375,11 +1484,29 @@ impl Ui {
             return;
         }
         text("Clip launcher", 28, 72, 230, 32, 22, INK, true, Align::Left);
+        let chord = self.launcher_chord().unwrap_or("—".into());
+        let source = if running {
+            "Playing chord"
+        } else {
+            "Clip chord"
+        };
+        text(
+            &format!("{source}  {chord}"),
+            244,
+            66,
+            283,
+            31,
+            15,
+            MINT,
+            true,
+            Align::Left,
+        );
         text("SCENES", 28, 119, 120, 27, 12, DIM, true, Align::Left);
         for (track, name) in TRACKS.iter().enumerate() {
             let x = 176 + track as i32 * 216;
             rect(x, 119, 4, 25, ACCENTS[track]);
-            text(name, x + 12, 117, 185, 29, 16, INK, true, Align::Left);
+            text(name, x + 12, 117, 120, 29, 16, INK, true, Align::Left);
+            self.paint_track_mix(track, x + 147, 119, 24);
         }
         for (scene, name) in NAMES.iter().enumerate() {
             let y = 156 + scene as i32 * 44;
@@ -1778,7 +1905,8 @@ impl Ui {
         for (track, name) in TRACKS.iter().enumerate() {
             let y = 649 + track as i32 * 24;
             rect(28, y, 4, 21, ACCENTS[track]);
-            text(name, 39, y, 92, 21, 13, INK, true, Align::Left);
+            text(name, 39, y, 51, 21, 13, INK, true, Align::Left);
+            self.paint_track_mix(track, 92, y, 21);
         }
         for col in 0..16 {
             let bar = self.timeline_page * 16 + col;
@@ -1832,6 +1960,32 @@ impl Ui {
         if song.clips[self.scene][self.track].audio.is_some() {
             button("Trim / fade", 28, 518, 110, 34, TILE, INK);
             button("Split", 142, 518, 118, 34, TILE, INK);
+        }
+        if let Some(highlight) = self.preset_menu {
+            let bank = BANKS[self.track];
+            rect(878, 434, 156, bank.len() as i32 * 22 + 4, BG);
+            for (row, label) in bank.iter().enumerate() {
+                let y = 436 + row as i32 * 22;
+                rect(
+                    880,
+                    y,
+                    152,
+                    22,
+                    if row == highlight { 0x354d53 } else { PANEL },
+                );
+                let active = row == usize::from(song.preset[self.track]);
+                text(
+                    label,
+                    889,
+                    y,
+                    133,
+                    22,
+                    13,
+                    if active { MINT } else { INK },
+                    active,
+                    Align::Left,
+                );
+            }
         }
         rect(0, 755, 1060, 40, PANEL);
         let status = if self.monitor.failed.load(Ordering::Relaxed) {
@@ -1974,7 +2128,8 @@ pub fn attach(
         tuning_pad: 0,
         automation_channel: 0,
         arrangement_copy: None,
-        instrument_menus: BANKS.map(MenuItem::new),
+        preset_menu: None,
+        live_chord: 0,
         tx,
         monitor,
         audio_status: audio_status.clone(),
@@ -2059,6 +2214,8 @@ pub fn attach(
         Event::Focus => true,
         Event::Unfocus => {
             if let Ok(mut state) = input.try_borrow_mut() {
+                state.preset_menu = None;
+                widget.redraw();
                 state.typing = 0;
                 state.mouse_note = None;
                 state.sync_keys();
@@ -2087,6 +2244,21 @@ pub fn attach(
                 return false;
             };
             let key = app::event_key();
+            if let Some(row) = state.preset_menu {
+                let count = BANKS[state.track].len();
+                match key {
+                    Key::Escape => state.preset_menu = None,
+                    Key::Down => state.preset_menu = Some((row + 1) % count),
+                    Key::Up => state.preset_menu = Some((row + count - 1) % count),
+                    Key::Enter => {
+                        state.preset_menu = None;
+                        state.set_preset(row);
+                    }
+                    _ => return false,
+                }
+                widget.redraw();
+                return true;
+            }
             if state.view == 2 && !app::is_event_ctrl() && !app::is_event_command() {
                 if let Some(note) = u8::try_from(key.bits()).ok().and_then(studio::key_note) {
                     state.typing |= 1 << note;
@@ -2133,6 +2305,9 @@ pub fn attach(
                 || state.playhead != position
                 || state.monitor.failed.load(Ordering::Relaxed);
             state.playhead = position;
+            let chord = state.monitor.chord.load(Ordering::Relaxed);
+            redraw |= chord != state.live_chord;
+            state.live_chord = chord;
             let steps = state.monitor.clip_steps.load(Ordering::Relaxed);
             redraw |= state.clip_steps != steps;
             state.clip_steps = steps;

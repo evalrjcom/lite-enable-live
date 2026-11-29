@@ -95,7 +95,7 @@ pub const DRUMS: [&str; 8] = [
     "High tom",
     "Rim",
 ];
-const SCALE: [u8; 8] = [0, 2, 3, 5, 7, 8, 10, 12];
+pub const SCALE: [u8; 8] = [0, 2, 3, 5, 7, 8, 10, 12];
 pub const NOTES: [&str; 8] = ["C", "D", "Eb", "F", "G", "Ab", "Bb", "C+"];
 pub const SCENES: usize = 4;
 pub const STEPS: usize = 16;
@@ -335,6 +335,7 @@ impl Playback {
 
 #[derive(Clone, Copy, Default)]
 struct Voice {
+    midi: u8,
     age: f32,
     length: f32,
     gate: f32,
@@ -609,6 +610,7 @@ impl Engine {
                     1.
                 };
                 *voice = Voice {
+                    midi,
                     speed,
                     preset,
                     gain,
@@ -632,6 +634,38 @@ impl Engine {
         }
         self.next_step += f64::from(self.rate) * step_seconds;
     }
+    /// Held pitches from the Chords track, excluding release tails and inactive cells.
+    /// Bit zero represents MIDI C3 so project-key changes do not rename ringing voices.
+    pub fn held_chord(&self) -> u64 {
+        let track = 2;
+        let song = &self.current.song;
+        let value = self.active[track];
+        if !self.current.playing
+            || value == EMPTY
+            || song.mute[track]
+            || self.current.solo != 0 && self.current.solo & (1 << track) == 0
+        {
+            return 0;
+        }
+        let (scene, phase) = source(value);
+        let clip = &song.clips[scene][track];
+        if clip.audio.is_some() || phase >= usize::from(clip.bars) {
+            return 0;
+        }
+        if self.current.arrangement {
+            let bar = self.position / STEPS;
+            let local = self.position % STEPS;
+            let offset = usize::from(song.studio.offset[bar][track]);
+            if local < offset || local >= offset + usize::from(song.studio.length[bar][track]) {
+                return 0;
+            }
+        }
+        self.voices[track]
+            .iter()
+            .filter(|v| v.age < v.gate && v.midi >= 48)
+            .fold(0, |mask, voice| mask | 1_u64 << (voice.midi - 48))
+    }
+
     pub fn frame(&mut self) -> [f32; 2] {
         self.mix_frame().1
     }
@@ -1007,6 +1041,45 @@ mod tests {
         bytes.push(1);
         fs::write(&project, bytes).unwrap();
         assert!(Project::load(&project).is_err());
+    }
+
+    #[test]
+    fn chord_readout_uses_held_voices_and_follows_track_controls() {
+        let mut song = Project::blank();
+        song.bpm = 120;
+        song.studio.key = 2;
+        let clip = &mut song.clips[0][2];
+        clip.steps[0] = 0b10101;
+        for lane in [0, 2, 4] {
+            clip.duration[0][lane] = 1;
+        }
+        let mut playback = Playback {
+            playing: true,
+            ..Playback::new(song)
+        };
+        let mut engine = Engine::new(8000);
+        engine.update(playback.clone());
+        engine.frame();
+        assert_eq!(
+            studio::chord(engine.held_chord(), 48).as_deref(),
+            Some("Dm")
+        );
+        playback.solo = 1;
+        engine.update(playback.clone());
+        assert_eq!(engine.held_chord(), 0);
+        playback.solo = 4;
+        engine.update(playback.clone());
+        assert_eq!(
+            studio::chord(engine.held_chord(), 48).as_deref(),
+            Some("Dm")
+        );
+        for _ in 0..1010 {
+            engine.frame();
+        }
+        assert_eq!(engine.held_chord(), 0);
+        playback.playing = false;
+        engine.update(playback);
+        assert_eq!(engine.held_chord(), 0);
     }
 
     #[test]

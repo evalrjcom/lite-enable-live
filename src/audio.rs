@@ -15,6 +15,7 @@ pub struct Monitor {
     pub scenes: AtomicUsize,
     pub failed: AtomicBool,
     pub clip_steps: AtomicUsize,
+    pub chord: AtomicU64,
     pub jam_count: AtomicUsize,
     pub jam_finished: AtomicU64,
     jam: [AtomicU32; MAX_BARS],
@@ -138,6 +139,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
             );
             monitor.scenes.store(engine.scene_mask(), Ordering::Relaxed);
             monitor.step.store(engine.position, Ordering::Relaxed);
+            monitor.chord.store(engine.held_chord(), Ordering::Relaxed);
         },
         move |_| errors.failed.store(true, Ordering::Relaxed),
         None,
