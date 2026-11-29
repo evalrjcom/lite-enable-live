@@ -33,11 +33,36 @@ const MINT: u32 = 0x7be7c3;
 const ACCENTS: [u32; 4] = [0xffa984, 0x7be7c3, 0xb6adff, 0x81c5ff];
 const NAMES: [&str; SCENES] = ["Intro", "Groove", "Lift", "Outro"];
 
+const KEY_INSTRUMENT: (i32, i32) = (153, 112);
+const KEY_PRESET: (i32, i32) = (275, 154);
+const KEY_MENU_ROW: i32 = 22;
+
+#[derive(Clone, Copy)]
+enum KeyboardChoice {
+    Instrument,
+    Preset,
+}
+
+impl KeyboardChoice {
+    fn column(self) -> (i32, i32) {
+        match self {
+            Self::Instrument => KEY_INSTRUMENT,
+            Self::Preset => KEY_PRESET,
+        }
+    }
+    fn names(self, track: usize) -> &'static [&'static str] {
+        match self {
+            Self::Instrument => &TRACKS[1..],
+            Self::Preset => BANKS[track],
+        }
+    }
+}
+
 struct Ui {
     playback: Playback,
     view: usize,
     keyboard_docked: bool,
-    keyboard_menu: Option<usize>,
+    keyboard_menu: Option<(KeyboardChoice, usize)>,
     typing: u64,
     mouse_note: Option<u8>,
     keyboard_drag: bool,
@@ -760,44 +785,62 @@ impl Ui {
         (start..end).find_map(at)
     }
 
-    fn select_keyboard_preset(&mut self, row: usize) {
-        self.playback.key_preset = Some(row as u8);
+    fn select_keyboard_choice(&mut self, choice: KeyboardChoice, row: usize) {
+        match choice {
+            KeyboardChoice::Instrument if self.playback.key_track != row + 1 => {
+                self.playback.key_track = row + 1;
+                self.playback.key_preset = None;
+            }
+            KeyboardChoice::Instrument => {}
+            KeyboardChoice::Preset => self.playback.key_preset = Some(row as u8),
+        }
         self.keyboard_menu = None;
+        self.publish();
+    }
+
+    fn shift_octave(&mut self, up: bool) {
+        self.playback.key_base = if up {
+            (self.playback.key_base + 12).min(60)
+        } else {
+            self.playback.key_base.saturating_sub(12).max(24)
+        };
         self.publish();
     }
 
     fn keyboard_click(&mut self, x: i32, y: i32, right: bool) -> bool {
         let top = self.keyboard_top();
-        if self.keyboard_menu.is_some() {
-            let bank = BANKS[self.playback.key_track];
-            let menu_y = self.keyboard_menu_top();
-            self.keyboard_menu = None;
+        if let Some((choice, _)) = self.keyboard_menu.take() {
+            let (left, width) = choice.column();
+            let count = choice.names(self.playback.key_track).len() as i32;
+            let menu_y = self.keyboard_menu_top(count);
             if !right
-                && (488..688).contains(&x)
-                && (menu_y..menu_y + bank.len() as i32 * 22).contains(&y)
+                && (left..left + width).contains(&x)
+                && (menu_y..menu_y + count * KEY_MENU_ROW).contains(&y)
             {
-                self.select_keyboard_preset(((y - menu_y) / 22) as usize);
+                self.select_keyboard_choice(choice, ((y - menu_y) / KEY_MENU_ROW) as usize);
             }
             return true;
         }
         if !self.keyboard_enabled() {
             return false;
         }
-        if (top..top + 30).contains(&y) {
+        if (top - 1..top + 34).contains(&y) {
+            if right {
+                return false;
+            }
+            let track = self.playback.key_track;
+            let (inst, inst_width) = KEY_INSTRUMENT;
+            let (preset, preset_width) = KEY_PRESET;
             match x {
-                28..=233 => {
-                    self.playback.key_track = self.playback.key_track % 3 + 1;
-                    self.playback.key_preset = None;
+                28..=61 => self.shift_octave(false),
+                105..=138 => self.shift_octave(true),
+                x if (inst..inst + inst_width).contains(&x) => {
+                    self.keyboard_menu = Some((KeyboardChoice::Instrument, track - 1));
                 }
-                250..=352 => {
-                    self.playback.key_base = self.playback.key_base.saturating_sub(12).max(24)
+                x if (preset..preset + preset_width).contains(&x) => {
+                    self.keyboard_menu = Some((KeyboardChoice::Preset, self.keyboard_preset()));
                 }
-                364..=464 => self.playback.key_base = (self.playback.key_base + 12).min(60),
-                488..=687 => {
-                    self.keyboard_menu = Some(self.keyboard_preset());
-                    return true;
-                }
-                706..=823 => {
+                895..=1017 => {
                     let expanded = self.view == 2;
                     self.keyboard_docked = expanded;
                     self.view = 0;
@@ -807,11 +850,9 @@ impl Ui {
                         self.keyboard_drag = false;
                         self.sync_keys();
                     }
-                    return true;
                 }
                 _ => return false,
             }
-            self.publish();
             return true;
         }
         if let Some(note) = self.keyboard_point(x, y) {
@@ -833,12 +874,12 @@ impl Ui {
         )
     }
 
-    fn keyboard_menu_top(&self) -> i32 {
+    fn keyboard_menu_top(&self, count: i32) -> i32 {
         let top = self.keyboard_top();
         if self.view == 2 {
-            top + 32
+            top + 36
         } else {
-            top - BANKS[self.playback.key_track].len() as i32 * 22 - 2
+            top - count * KEY_MENU_ROW - 4
         }
     }
 
@@ -1125,54 +1166,140 @@ impl Ui {
         let held = self.playback.keys;
         let base = self.playback.key_base;
         let track = self.playback.key_track;
-        button(TRACKS[track], 28, top, 206, 30, TILE, INK);
-        button("Octave −", 250, top, 103, 30, TILE, INK);
-        button("Octave +", 364, top, 101, 30, TILE, INK);
-        button(
-            &format!("{}   ▾", BANKS[track][self.keyboard_preset()]),
-            488,
+        let quiet = 0x202936;
+        rounded(27, top - 1, 112, 34, 6, quiet);
+        text(
+            "↓ −",
+            28,
             top,
-            200,
-            30,
-            TILE,
-            INK,
+            34,
+            32,
+            14,
+            if base > 24 { INK } else { DIM },
+            true,
+            Align::Center,
         );
-        button(
+        text(
+            "↑ +",
+            105,
+            top,
+            34,
+            32,
+            14,
+            if base < 60 { INK } else { DIM },
+            true,
+            Align::Center,
+        );
+        rect(62, top + 6, 1, 20, 0x354052);
+        rect(103, top + 6, 1, 20, 0x354052);
+        text(
+            &format!("C{}", base / 12 - 1),
+            63,
+            top,
+            40,
+            32,
+            13,
+            MINT,
+            true,
+            Align::Center,
+        );
+        for (choice, caption, value) in [
+            (KeyboardChoice::Instrument, "Instrument", TRACKS[track]),
+            (
+                KeyboardChoice::Preset,
+                "Preset",
+                BANKS[track][self.keyboard_preset()],
+            ),
+        ] {
+            let (left, width) = choice.column();
+            rounded(left, top - 1, width, 34, 6, quiet);
+            text(
+                caption,
+                left + 9,
+                top,
+                width - 30,
+                13,
+                10,
+                DIM,
+                false,
+                Align::Left,
+            );
+            text(
+                value,
+                left + 9,
+                top + 12,
+                width - 30,
+                20,
+                13,
+                INK,
+                true,
+                Align::Left,
+            );
+            text(
+                "▾",
+                left + width - 21,
+                top,
+                15,
+                32,
+                13,
+                DIM,
+                false,
+                Align::Center,
+            );
+        }
+        let detected = studio::chord(held, base);
+        let chord = match &detected {
+            Some(name) => name.as_str(),
+            None if held.count_ones() > 1 => "Unrecognized",
+            None => "—",
+        };
+        rounded(447, top - 1, 166, 34, 6, 0x142a2b);
+        text("Chord", 457, top, 48, 32, 11, DIM, false, Align::Left);
+        text(
+            chord,
+            505,
+            top,
+            99,
+            32,
+            15,
+            if detected.is_some() { MINT } else { DIM },
+            true,
+            Align::Center,
+        );
+        text(
             if self.view == 2 {
                 "Dock keyboard"
             } else {
                 "Hide dock"
             },
-            706,
+            895,
             top,
-            118,
-            30,
-            TILE,
+            122,
+            32,
+            13,
             INK,
+            true,
+            Align::Right,
         );
-        let chord = studio::chord(held, base).unwrap_or_else(|| {
-            if held.count_ones() < 2 {
-                "Play a chord".into()
-            } else {
-                "No recognized chord".into()
-            }
-        });
         if self.view == 2 {
-            text(&chord, 28, 184, 510, 48, 34, MINT, true, Align::Left);
+            let notes = studio::note_labels(held, base);
             text(
-                &studio::note_labels(held, base),
-                450,
-                184,
-                568,
-                48,
+                if notes.is_empty() {
+                    "Play with your mouse or typing keys"
+                } else {
+                    &notes
+                },
+                28,
+                193,
+                990,
+                35,
                 14,
                 DIM,
                 false,
-                Align::Right,
+                Align::Left,
             );
-        } else {
-            text(&chord, 835, top, 184, 30, 14, MINT, true, Align::Right);
         }
+        rounded(24, y - 4, 992, height + 8, 5, 0x0b1018);
         for (i, &key) in studio::WHITE_KEYS.iter().enumerate() {
             let note = (i / 7 * 12) as u8 + studio::WHITE_NOTES[i % 7];
             let x = 28 + i as i32 * 29;
@@ -1185,6 +1312,17 @@ impl Ui {
                     MINT
                 } else {
                     0xe2e7ea
+                },
+            );
+            rect(
+                x + 1,
+                y + height - 4,
+                25,
+                3,
+                if (held >> note) & 1 != 0 {
+                    0x4f9e89
+                } else {
+                    0xa3aebb
                 },
             );
             if i % 7 == 0 {
@@ -1231,6 +1369,17 @@ impl Ui {
                     BG
                 },
             );
+            rect(
+                x + 2,
+                y + 2,
+                14,
+                2,
+                if (held >> note) & 1 != 0 {
+                    MINT
+                } else {
+                    0x384352
+                },
+            );
             if let Some(index) = studio::BLACK_NOTES.iter().position(|&n| n == note) {
                 text(
                     &(index + 1).to_string(),
@@ -1248,31 +1397,43 @@ impl Ui {
     }
 
     fn paint_keyboard_menu(&self) {
-        let Some(highlight) = self.keyboard_menu else {
+        let Some((choice, highlight)) = self.keyboard_menu else {
             return;
         };
-        let bank = BANKS[self.playback.key_track];
-        let top = self.keyboard_menu_top();
-        rect(486, top - 2, 204, bank.len() as i32 * 22 + 4, BG);
-        for (row, label) in bank.iter().enumerate() {
-            let y = top + row as i32 * 22;
+        let track = self.playback.key_track;
+        let names = choice.names(track);
+        let (left, width) = choice.column();
+        let top = self.keyboard_menu_top(names.len() as i32);
+        rounded(
+            left - 2,
+            top - 2,
+            width + 4,
+            names.len() as i32 * KEY_MENU_ROW + 4,
+            5,
+            BG,
+        );
+        let selection = match choice {
+            KeyboardChoice::Instrument => track - 1,
+            KeyboardChoice::Preset => self.keyboard_preset(),
+        };
+        for (row, label) in names.iter().enumerate() {
+            let y = top + row as i32 * KEY_MENU_ROW;
             rect(
-                488,
+                left,
                 y,
-                200,
-                22,
+                width,
+                KEY_MENU_ROW,
                 if row == highlight { 0x354d53 } else { PANEL },
             );
-            let active = row == self.keyboard_preset();
             text(
                 label,
-                497,
+                left + 9,
                 y,
-                182,
-                22,
+                width - 18,
+                KEY_MENU_ROW,
                 13,
-                if active { MINT } else { INK },
-                active,
+                if row == selection { MINT } else { INK },
+                row == selection,
                 Align::Left,
             );
         }
@@ -2333,8 +2494,20 @@ fn text(
     draw::set_draw_color(Color::from_hex(color));
     draw::draw_text2(label, x, y, w, h, align | Align::Inside | Align::Clip);
 }
+// Small stepped corners stay legible even when the canvas is scaled down.
+fn rounded(x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+    let radius = r.min(w / 2).min(h / 2);
+    rect(x, y + radius, w, h - 2 * radius, color);
+    for dy in 0..radius {
+        let d = f64::from(radius - dy) - 0.5;
+        let inset =
+            (f64::from(radius) - (f64::from(radius * radius) - d * d).sqrt()).round() as i32;
+        rect(x + inset, y + dy, w - 2 * inset, 1, color);
+        rect(x + inset, y + h - 1 - dy, w - 2 * inset, 1, color);
+    }
+}
 fn button(label: &str, x: i32, y: i32, w: i32, h: i32, fill: u32, color: u32) {
-    rect(x, y, w, h, fill);
+    rounded(x, y, w, h, 4, fill);
     text(label, x, y, w, h, 13, color, true, Align::Center);
 }
 
@@ -2482,13 +2655,13 @@ pub fn attach(
                 return false;
             };
             let key = app::event_key();
-            if let Some(row) = state.keyboard_menu {
-                let count = BANKS[state.playback.key_track].len();
+            if let Some((choice, row)) = state.keyboard_menu {
+                let count = choice.names(state.playback.key_track).len();
                 match key {
                     Key::Escape => state.keyboard_menu = None,
-                    Key::Down => state.keyboard_menu = Some((row + 1) % count),
-                    Key::Up => state.keyboard_menu = Some((row + count - 1) % count),
-                    Key::Enter => state.select_keyboard_preset(row),
+                    Key::Down => state.keyboard_menu = Some((choice, (row + 1) % count)),
+                    Key::Up => state.keyboard_menu = Some((choice, (row + count - 1) % count)),
+                    Key::Enter => state.select_keyboard_choice(choice, row),
                     _ => return false,
                 }
                 widget.redraw();
@@ -2510,6 +2683,11 @@ pub fn attach(
                 return true;
             }
             if state.keyboard_enabled() && !app::is_event_ctrl() && !app::is_event_command() {
+                if key == Key::Up || key == Key::Down {
+                    state.shift_octave(key == Key::Up);
+                    widget.redraw();
+                    return true;
+                }
                 if let Some(note) = u8::try_from(key.bits()).ok().and_then(studio::key_note) {
                     state.typing |= 1 << note;
                     state.sync_keys();
