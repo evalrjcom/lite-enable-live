@@ -14,7 +14,7 @@ use fltk::{
     prelude::*,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -36,8 +36,11 @@ const NAMES: [&str; SCENES] = ["Intro", "Groove", "Lift", "Outro"];
 struct Ui {
     playback: Playback,
     view: usize,
+    keyboard_docked: bool,
+    keyboard_menu: Option<usize>,
     typing: u64,
     mouse_note: Option<u8>,
+    keyboard_drag: bool,
     capture: Option<(Capture, usize, usize)>,
     tuning_pad: usize,
     automation_channel: usize,
@@ -448,12 +451,40 @@ impl Ui {
         self.playback.keys = self.typing | self.mouse_note.map_or(0, |n| 1_u64 << n);
         self.publish();
     }
-    fn keyboard_point(x: i32, y: i32) -> Option<u8> {
-        if !(28..1014).contains(&x) || !(255..528).contains(&y) {
+    fn keyboard_enabled(&self) -> bool {
+        self.view == 2 || self.keyboard_docked
+    }
+    fn canvas_height(&self) -> i32 {
+        if self.keyboard_docked && self.view != 2 {
+            981
+        } else {
+            795
+        }
+    }
+    fn keyboard_top(&self) -> i32 {
+        if self.view == 2 {
+            136
+        } else {
+            805
+        }
+    }
+    fn keyboard_bounds(&self) -> (i32, i32, i32) {
+        if self.view == 2 {
+            (255, 273, 169)
+        } else {
+            (847, 122, 72)
+        }
+    }
+    fn keyboard_point(&self, x: i32, y: i32) -> Option<u8> {
+        if !self.keyboard_enabled() {
+            return None;
+        }
+        let (top, height, black) = self.keyboard_bounds();
+        if !(28..1014).contains(&x) || !(top..top + height).contains(&y) {
             return None;
         }
         let px = x - 28;
-        if y < 424 {
+        if y < top + black {
             let division = ((px + 14) / 29) as usize;
             if division > 0
                 && division < studio::WHITE_KEYS.len()
@@ -471,23 +502,6 @@ impl Ui {
     }
     fn studio_click(&mut self, x: i32, y: i32, right: bool) {
         if self.view == 2 {
-            if let Some(note) = Self::keyboard_point(x, y) {
-                self.mouse_note = Some(note);
-                self.sync_keys();
-                return;
-            }
-            if (125..166).contains(&y) {
-                if (28..234).contains(&x) {
-                    self.playback.key_track = self.playback.key_track % 3 + 1;
-                } else if (250..353).contains(&x) {
-                    self.playback.key_base = self.playback.key_base.saturating_sub(12).max(24);
-                } else if (364..465).contains(&x) {
-                    self.playback.key_base = (self.playback.key_base + 12).min(60);
-                }
-                self.typing = 0;
-                self.mouse_note = None;
-                self.sync_keys();
-            }
             if (630..669).contains(&y) && (28..1038).contains(&x) {
                 let index = ((x - 28) / 202) as usize;
                 let clip = &self.playback.song.clips[self.scene][2];
@@ -746,6 +760,88 @@ impl Ui {
         (start..end).find_map(at)
     }
 
+    fn select_keyboard_preset(&mut self, row: usize) {
+        self.playback.key_preset = Some(row as u8);
+        self.keyboard_menu = None;
+        self.publish();
+    }
+
+    fn keyboard_click(&mut self, x: i32, y: i32, right: bool) -> bool {
+        let top = self.keyboard_top();
+        if self.keyboard_menu.is_some() {
+            let bank = BANKS[self.playback.key_track];
+            let menu_y = self.keyboard_menu_top();
+            self.keyboard_menu = None;
+            if !right
+                && (488..688).contains(&x)
+                && (menu_y..menu_y + bank.len() as i32 * 22).contains(&y)
+            {
+                self.select_keyboard_preset(((y - menu_y) / 22) as usize);
+            }
+            return true;
+        }
+        if !self.keyboard_enabled() {
+            return false;
+        }
+        if (top..top + 30).contains(&y) {
+            match x {
+                28..=233 => {
+                    self.playback.key_track = self.playback.key_track % 3 + 1;
+                    self.playback.key_preset = None;
+                }
+                250..=352 => {
+                    self.playback.key_base = self.playback.key_base.saturating_sub(12).max(24)
+                }
+                364..=464 => self.playback.key_base = (self.playback.key_base + 12).min(60),
+                488..=687 => {
+                    self.keyboard_menu = Some(self.keyboard_preset());
+                    return true;
+                }
+                706..=823 => {
+                    let expanded = self.view == 2;
+                    self.keyboard_docked = expanded;
+                    self.view = 0;
+                    if !expanded {
+                        self.typing = 0;
+                        self.mouse_note = None;
+                        self.keyboard_drag = false;
+                        self.sync_keys();
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+            self.publish();
+            return true;
+        }
+        if let Some(note) = self.keyboard_point(x, y) {
+            if !right {
+                self.keyboard_drag = true;
+                self.mouse_note = Some(note);
+                self.sync_keys();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn keyboard_preset(&self) -> usize {
+        usize::from(
+            self.playback
+                .key_preset
+                .unwrap_or(self.playback.song.preset[self.playback.key_track]),
+        )
+    }
+
+    fn keyboard_menu_top(&self) -> i32 {
+        let top = self.keyboard_top();
+        if self.view == 2 {
+            top + 32
+        } else {
+            top - BANKS[self.playback.key_track].len() as i32 * 22 - 2
+        }
+    }
+
     fn click(&mut self, x: i32, y: i32, right: bool) {
         if self.preset_menu.take().is_some() {
             if !right && (880..1032).contains(&x) && y >= 436 {
@@ -754,6 +850,9 @@ impl Ui {
                     self.set_preset(row);
                 }
             }
+            return;
+        }
+        if self.keyboard_click(x, y, right) {
             return;
         }
         if self.view == 0 && (117..146).contains(&y) && (176..1032).contains(&x) {
@@ -782,9 +881,12 @@ impl Ui {
                 self.record_input();
             } else {
                 self.view = if self.view == target { 0 } else { target };
-                self.typing = 0;
-                self.mouse_note = None;
-                self.sync_keys();
+                if !self.keyboard_enabled() {
+                    self.typing = 0;
+                    self.mouse_note = None;
+                    self.keyboard_drag = false;
+                    self.sync_keys();
+                }
             }
             return;
         }
@@ -794,8 +896,13 @@ impl Ui {
         }
         if (24..56).contains(&y) {
             match x {
-                204..=277 => self.toggle_play(false),
-                282..=345 => self.stop(),
+                204..=345 => {
+                    if self.playback.playing {
+                        self.stop();
+                    } else {
+                        self.toggle_play(false);
+                    }
+                }
                 490..=652 => self.record_jam(),
                 357..=382 | 456..=481 if self.jam.is_none() => {
                     self.checkpoint();
@@ -1012,6 +1119,165 @@ impl Ui {
         }
         self.publish();
     }
+    fn paint_keyboard(&self) {
+        let top = self.keyboard_top();
+        let (y, height, black_height) = self.keyboard_bounds();
+        let held = self.playback.keys;
+        let base = self.playback.key_base;
+        let track = self.playback.key_track;
+        button(TRACKS[track], 28, top, 206, 30, TILE, INK);
+        button("Octave −", 250, top, 103, 30, TILE, INK);
+        button("Octave +", 364, top, 101, 30, TILE, INK);
+        button(
+            &format!("{}   ▾", BANKS[track][self.keyboard_preset()]),
+            488,
+            top,
+            200,
+            30,
+            TILE,
+            INK,
+        );
+        button(
+            if self.view == 2 {
+                "Dock keyboard"
+            } else {
+                "Hide dock"
+            },
+            706,
+            top,
+            118,
+            30,
+            TILE,
+            INK,
+        );
+        let chord = studio::chord(held, base).unwrap_or_else(|| {
+            if held.count_ones() < 2 {
+                "Play a chord".into()
+            } else {
+                "No recognized chord".into()
+            }
+        });
+        if self.view == 2 {
+            text(&chord, 28, 184, 510, 48, 34, MINT, true, Align::Left);
+            text(
+                &studio::note_labels(held, base),
+                450,
+                184,
+                568,
+                48,
+                14,
+                DIM,
+                false,
+                Align::Right,
+            );
+        } else {
+            text(&chord, 835, top, 184, 30, 14, MINT, true, Align::Right);
+        }
+        for (i, &key) in studio::WHITE_KEYS.iter().enumerate() {
+            let note = (i / 7 * 12) as u8 + studio::WHITE_NOTES[i % 7];
+            let x = 28 + i as i32 * 29;
+            rect(
+                x,
+                y,
+                27,
+                height,
+                if (held >> note) & 1 != 0 {
+                    MINT
+                } else {
+                    0xe2e7ea
+                },
+            );
+            if i % 7 == 0 {
+                let octave = (base + note) / 12 - 1;
+                text(
+                    &format!("C{octave}"),
+                    x,
+                    y + height - 40,
+                    27,
+                    18,
+                    12,
+                    0x26584b,
+                    true,
+                    Align::Center,
+                );
+            }
+            text(
+                &(key as char).to_string(),
+                x,
+                y + height - 21,
+                27,
+                18,
+                12,
+                BG,
+                true,
+                Align::Center,
+            );
+        }
+        for i in 0..studio::WHITE_KEYS.len() - 1 {
+            let degree = studio::WHITE_NOTES[i % 7];
+            if ![0, 2, 5, 7, 9].contains(&degree) {
+                continue;
+            }
+            let note = (i / 7 * 12) as u8 + degree + 1;
+            let x = 48 + i as i32 * 29;
+            rect(
+                x,
+                y,
+                18,
+                black_height,
+                if (held >> note) & 1 != 0 {
+                    0x308363
+                } else {
+                    BG
+                },
+            );
+            if let Some(index) = studio::BLACK_NOTES.iter().position(|&n| n == note) {
+                text(
+                    &(index + 1).to_string(),
+                    x,
+                    y + black_height - 23,
+                    18,
+                    20,
+                    11,
+                    INK,
+                    true,
+                    Align::Center,
+                );
+            }
+        }
+    }
+
+    fn paint_keyboard_menu(&self) {
+        let Some(highlight) = self.keyboard_menu else {
+            return;
+        };
+        let bank = BANKS[self.playback.key_track];
+        let top = self.keyboard_menu_top();
+        rect(486, top - 2, 204, bank.len() as i32 * 22 + 4, BG);
+        for (row, label) in bank.iter().enumerate() {
+            let y = top + row as i32 * 22;
+            rect(
+                488,
+                y,
+                200,
+                22,
+                if row == highlight { 0x354d53 } else { PANEL },
+            );
+            let active = row == self.keyboard_preset();
+            text(
+                label,
+                497,
+                y,
+                182,
+                22,
+                13,
+                if active { MINT } else { INK },
+                active,
+                Align::Left,
+            );
+        }
+    }
+
     fn paint_studio(&self) {
         let song = &self.playback.song;
         if self.view == 1 {
@@ -1223,89 +1489,7 @@ impl Ui {
                 true,
                 Align::Left,
             );
-            button(TRACKS[self.playback.key_track], 28, 136, 206, 30, TILE, INK);
-            button("Octave −", 250, 136, 103, 30, TILE, INK);
-            button("Octave +", 364, 136, 101, 30, TILE, INK);
-            let held = self.playback.keys;
-            let chord = studio::chord(held, self.playback.key_base).unwrap_or_else(|| {
-                if held.count_ones() < 2 {
-                    "Play a chord".into()
-                } else {
-                    "No recognized chord".into()
-                }
-            });
-            text(&chord, 28, 184, 510, 48, 34, MINT, true, Align::Left);
-            text(
-                &studio::note_labels(held, self.playback.key_base),
-                450,
-                184,
-                568,
-                48,
-                14,
-                DIM,
-                false,
-                Align::Right,
-            );
-            for (i, &k) in studio::WHITE_KEYS.iter().enumerate() {
-                let note = (i / 7 * 12) as u8 + studio::WHITE_NOTES[i % 7];
-                let x = 28 + i as i32 * 29;
-                rect(
-                    x,
-                    255,
-                    27,
-                    273,
-                    if (self.playback.keys >> note) & 1 != 0 {
-                        MINT
-                    } else {
-                        0xe2e7ea
-                    },
-                );
-                text(
-                    &(k as char).to_string(),
-                    x,
-                    476,
-                    29,
-                    40,
-                    12,
-                    BG,
-                    true,
-                    Align::Center,
-                );
-            }
-            for i in 0..studio::WHITE_KEYS.len() - 1 {
-                let note = (i / 7 * 12) as u8 + studio::WHITE_NOTES[i % 7];
-                let x = 28 + i as i32 * 29;
-                if i + 1 < studio::WHITE_KEYS.len()
-                    && [0, 2, 5, 7, 9].contains(&studio::WHITE_NOTES[i % 7])
-                {
-                    let black = note + 1;
-                    let bx = x + 20;
-                    rect(
-                        bx,
-                        255,
-                        18,
-                        169,
-                        if (self.playback.keys >> black) & 1 != 0 {
-                            0x308363
-                        } else {
-                            BG
-                        },
-                    );
-                    if let Some(index) = studio::BLACK_NOTES.iter().position(|&n| n == black) {
-                        text(
-                            &(index + 1).to_string(),
-                            bx,
-                            376,
-                            18,
-                            26,
-                            11,
-                            INK,
-                            true,
-                            Align::Center,
-                        );
-                    }
-                }
-            }
+            self.paint_keyboard();
             text(
                 &format!(
                     "Progressions · {} minor · {}",
@@ -1399,6 +1583,15 @@ impl Ui {
         text(&self.status, 28, 755, 1004, 40, 13, INK, false, Align::Left);
     }
     fn paint(&self) {
+        self.paint_main();
+        if self.keyboard_docked && self.view != 2 {
+            rect(0, 795, 1060, 186, PANEL);
+            self.paint_keyboard();
+        }
+        self.paint_keyboard_menu();
+    }
+
+    fn paint_main(&self) {
         let song = &self.playback.song;
         let position = self.playhead;
         let running = self.playback.playing;
@@ -1415,19 +1608,14 @@ impl Ui {
             Align::Left,
         );
         button(
-            if running && !self.playback.arrangement {
-                "Stop"
-            } else {
-                "Play clips"
-            },
+            if running { "Stop" } else { "Play clips" },
             204,
             24,
-            74,
+            141,
             32,
             MINT,
             BG,
         );
-        button("Stop", 282, 24, 64, 32, TILE, INK);
         button("-", 357, 24, 26, 32, TILE, INK);
         button(&format!("{} BPM", song.bpm), 385, 24, 69, 32, PANEL, INK);
         button("+", 456, 24, 26, 32, TILE, INK);
@@ -1883,7 +2071,7 @@ impl Ui {
             ("− Last bar", 644, 87),
             (
                 if running && self.playback.arrangement {
-                    "Stop"
+                    "Playing song"
                 } else {
                     "Play song"
                 },
@@ -2080,8 +2268,43 @@ fn filename(path: &std::path::Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+#[derive(Clone, Copy)]
+struct Canvas {
+    x: i32,
+    y: i32,
+    sx: f64,
+    sy: f64,
+}
+impl Canvas {
+    fn new(widget: &Frame, height: i32) -> Self {
+        Self {
+            x: widget.x(),
+            y: widget.y(),
+            sx: f64::from(widget.w().max(1)) / 1060.,
+            sy: f64::from(widget.h().max(1)) / f64::from(height),
+        }
+    }
+    fn point(self, x: i32, y: i32) -> (i32, i32) {
+        (
+            (f64::from(x - self.x) / self.sx).floor() as i32,
+            (f64::from(y - self.y) / self.sy).floor() as i32,
+        )
+    }
+    fn bounds(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let left = (f64::from(x) * self.sx).round() as i32;
+        let top = (f64::from(y) * self.sy).round() as i32;
+        let right = (f64::from(x + w) * self.sx).round() as i32;
+        let bottom = (f64::from(y + h) * self.sy).round() as i32;
+        (left + self.x, top + self.y, right - left, bottom - top)
+    }
+}
+thread_local! {
+    static CANVAS:Cell<Canvas>=const {Cell::new(Canvas{x:0,y:0,sx:1.,sy:1.})};
+}
+
 fn rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
     draw::set_draw_color(Color::from_hex(color));
+    let (x, y, w, h) = CANVAS.get().bounds(x, y, w, h);
     draw::draw_rectf(x, y, w, h);
 }
 #[allow(clippy::too_many_arguments)]
@@ -2096,6 +2319,9 @@ fn text(
     bold: bool,
     align: Align,
 ) {
+    let canvas = CANVAS.get();
+    let (x, y, w, h) = canvas.bounds(x, y, w, h);
+    let size = (f64::from(size) * canvas.sx.min(canvas.sy)).round().max(1.) as i32;
     draw::set_font(
         if bold {
             Font::HelveticaBold
@@ -2122,8 +2348,11 @@ pub fn attach(
     let state = Rc::new(RefCell::new(Ui {
         playback,
         view: 0,
+        keyboard_docked: false,
+        keyboard_menu: None,
         typing: 0,
         mouse_note: None,
+        keyboard_drag: false,
         capture: None,
         tuning_pad: 0,
         automation_channel: 0,
@@ -2151,8 +2380,9 @@ pub fn attach(
         status: "Demo loaded · press Space to play".into(),
     }));
     let view = state.clone();
-    frame.draw(move |_| {
+    frame.draw(move |widget| {
         if let Ok(state) = view.try_borrow() {
+            CANVAS.set(Canvas::new(widget, state.canvas_height()));
             state.paint();
         }
     });
@@ -2163,18 +2393,19 @@ pub fn attach(
             let Ok(mut state) = input.try_borrow_mut() else {
                 return false;
             };
-            state.click(
-                app::event_x(),
-                app::event_y(),
-                app::event_mouse_button() == app::MouseButton::Right,
-            );
+            let (x, y) =
+                Canvas::new(widget, state.canvas_height()).point(app::event_x(), app::event_y());
+            state.click(x, y, app::event_mouse_button() == app::MouseButton::Right);
             widget.redraw();
             true
         }
         Event::DndEnter | Event::DndDrag => true,
         Event::DndRelease => {
             if let Ok(mut state) = input.try_borrow_mut() {
-                state.drop_point = Some((app::event_x(), app::event_y()));
+                state.drop_point = Some(
+                    Canvas::new(widget, state.canvas_height())
+                        .point(app::event_x(), app::event_y()),
+                );
             }
             true
         }
@@ -2199,13 +2430,18 @@ pub fn attach(
             let Ok(mut state) = input.try_borrow_mut() else {
                 return false;
             };
-            if state.view != 2 || state.mouse_note.is_none() {
+            if !state.keyboard_enabled() || !state.keyboard_drag {
                 return false;
             }
             state.mouse_note = if event == Event::Released {
+                state.keyboard_drag = false;
                 None
             } else {
-                Ui::keyboard_point(app::event_x(), app::event_y())
+                {
+                    let (x, y) = Canvas::new(widget, state.canvas_height())
+                        .point(app::event_x(), app::event_y());
+                    state.keyboard_point(x, y)
+                }
             };
             state.sync_keys();
             widget.redraw();
@@ -2215,9 +2451,11 @@ pub fn attach(
         Event::Unfocus => {
             if let Ok(mut state) = input.try_borrow_mut() {
                 state.preset_menu = None;
+                state.keyboard_menu = None;
                 widget.redraw();
                 state.typing = 0;
                 state.mouse_note = None;
+                state.keyboard_drag = false;
                 state.sync_keys();
             }
             true
@@ -2226,7 +2464,7 @@ pub fn attach(
             let Ok(mut state) = input.try_borrow_mut() else {
                 return false;
             };
-            if state.view != 2 {
+            if !state.keyboard_enabled() {
                 return false;
             }
             let key = app::event_key().bits();
@@ -2244,6 +2482,18 @@ pub fn attach(
                 return false;
             };
             let key = app::event_key();
+            if let Some(row) = state.keyboard_menu {
+                let count = BANKS[state.playback.key_track].len();
+                match key {
+                    Key::Escape => state.keyboard_menu = None,
+                    Key::Down => state.keyboard_menu = Some((row + 1) % count),
+                    Key::Up => state.keyboard_menu = Some((row + count - 1) % count),
+                    Key::Enter => state.select_keyboard_preset(row),
+                    _ => return false,
+                }
+                widget.redraw();
+                return true;
+            }
             if let Some(row) = state.preset_menu {
                 let count = BANKS[state.track].len();
                 match key {
@@ -2259,7 +2509,7 @@ pub fn attach(
                 widget.redraw();
                 return true;
             }
-            if state.view == 2 && !app::is_event_ctrl() && !app::is_event_command() {
+            if state.keyboard_enabled() && !app::is_event_ctrl() && !app::is_event_command() {
                 if let Some(note) = u8::try_from(key.bits()).ok().and_then(studio::key_note) {
                     state.typing |= 1 << note;
                     state.sync_keys();

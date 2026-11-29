@@ -313,6 +313,7 @@ pub struct Playback {
     pub keys: u64,
     pub key_base: u8,
     pub key_track: usize,
+    pub key_preset: Option<u8>,
     pub solo: u8,
 }
 impl Playback {
@@ -325,6 +326,7 @@ impl Playback {
             keys: 0,
             key_base: 48,
             key_track: 2,
+            key_preset: None,
             solo: 0,
             playing: false,
             arrangement: false,
@@ -423,15 +425,21 @@ impl Engine {
             self.active = [EMPTY; 4];
             self.clip_steps = [0; 4];
         }
-        let previous = if self.current.key_base == state.key_base
+        let track = state.key_track.max(1);
+        let patch = state.key_preset.unwrap_or(state.song.preset[track]);
+        let old_track = self.current.key_track.max(1);
+        let old_patch = self
+            .current
+            .key_preset
+            .unwrap_or(self.current.song.preset[old_track]);
+        let previous = if patch == old_patch
+            && self.current.key_base == state.key_base
             && self.current.key_track == state.key_track
         {
             self.keyboard_mask
         } else {
             0
         };
-        let track = state.key_track.max(1);
-        let patch = state.song.preset[track];
         for (note, voice) in self.keyboard.iter_mut().enumerate() {
             let held = state.keys & (1 << note) != 0;
             let was_held = previous & (1 << note) != 0;
@@ -1041,6 +1049,25 @@ mod tests {
         bytes.push(1);
         fs::write(&project, bytes).unwrap();
         assert!(Project::load(&project).is_err());
+    }
+
+    #[test]
+    fn keyboard_override_revoices_held_notes_without_editing_track_preset() {
+        let mut state = Playback::new(Project::blank());
+        let mut engine = Engine::new(8000);
+        state.keys = 1;
+        engine.update(state.clone());
+        assert_eq!(engine.keyboard[0].preset, 0);
+        state.key_preset = Some(3);
+        engine.update(state.clone());
+        assert_eq!(engine.keyboard[0].preset, 3);
+        assert_eq!(engine.current.song.preset[2], 0);
+        for _ in 0..400 {
+            engine.frame();
+        }
+        state.keys = 0;
+        engine.update(state);
+        assert!(engine.keyboard[0].length < 1.);
     }
 
     #[test]

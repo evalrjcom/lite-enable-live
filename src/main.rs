@@ -46,10 +46,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Audio unavailable · WAV export is available".to_string()
         }
     };
-    let mut win = Window::new(0, 0, 1060, 795, "lite-enable-live").center_screen();
-    let frame = Frame::new(0, 0, 1060, 795, None);
+    let (mx, my) = app::get_mouse();
+    let screen = app::screen_num(mx, my);
+    let (sx, sy, sw, sh) = app::screen_work_area(screen);
+    let scale = (f64::from(sw.saturating_sub(32)) / 1060.)
+        .min(f64::from(sh.saturating_sub(72)) / 795.)
+        .clamp(0.25, 1.);
+    let w = (1060. * scale).round() as i32;
+    let h = (795. * scale).round() as i32;
+    let mut win = Window::new(
+        sx + (sw - w) / 2,
+        sy + (sh - h) / 2,
+        w,
+        h,
+        "lite-enable-live",
+    );
+    let frame = Frame::new(0, 0, w, h, None);
     win.end();
-    win.size_range(1060, 795, 1060, 795);
+    win.resizable(&frame);
+    win.size_range(w.min(640), h.min(480), 0, 0);
     ui::attach(
         frame.clone(),
         Playback::new(Project::demo()),
