@@ -174,6 +174,52 @@ impl Sample {
         let refinement = (0.5 * (a - c) / (a - 2. * b + c)).clamp(-0.5, 0.5);
         Some((rate / (low as f32 + i as f32 + refinement)).clamp(30., 1200.))
     }
+    /// Overlap two unstretched grains while moving their anchors through the
+    /// original sample at the requested clip speed. The source stays editable.
+    pub fn warped_at(&self, seconds: f64, duration: f64) -> [f32; 2] {
+        if !(0.0..duration).contains(&seconds) {
+            return [0.; 2];
+        }
+        let ratio = f64::from(self.duration()) / duration;
+        if (ratio - 1.).abs() < 0.001 {
+            return self.at(seconds);
+        }
+        let hop = 0.024;
+        let anchor = (seconds / hop).floor() * hop;
+        let local = seconds - anchor;
+        let first = self.at((anchor * ratio + local).max(0.));
+        let second = self.at(((anchor - hop) * ratio + local + hop).max(0.));
+        let blend = (local / hop) as f32;
+        let weight = blend * blend * (3. - 2. * blend);
+        std::array::from_fn(|ch| first[ch] * weight + second[ch] * (1. - weight))
+    }
+
+    pub fn comp(takes: &[(&Sample, bool, f64)], seconds_per_bar: f64) -> Self {
+        let rate = 44100;
+        let frames_per_bar = (seconds_per_bar * f64::from(rate)).round() as usize;
+        let frames = takes
+            .iter()
+            .enumerate()
+            .flat_map(|(bar, (sample, warp, length))| {
+                (0..frames_per_bar).map(move |i| {
+                    let t = bar as f64 * seconds_per_bar + i as f64 / f64::from(rate);
+                    let frame = if *warp {
+                        sample.warped_at(t, *length)
+                    } else {
+                        sample.at(t)
+                    };
+                    let fade = (i.min(frames_per_bar - 1 - i) as f32 / 132.).min(1.);
+                    frame.map(|value| (value * 32767. * fade).round() as i16)
+                })
+            })
+            .collect::<Vec<_>>();
+        Self {
+            name: "Comped take".into(),
+            rate,
+            frames: frames.into(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -241,6 +287,18 @@ pub fn read<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
 #[cfg(test)]
 mod edit_tests {
     use super::*;
+    #[test]
+    fn warp_and_comp_keep_source_frames_and_target_lengths() {
+        let a = Sample::recorded(8000, vec![[12000; 2]; 16000]);
+        let b = Sample::recorded(8000, vec![[-10000; 2]; 16000]);
+        assert_eq!(a.warped_at(3., 3.), [0.; 2]);
+        assert!(a.warped_at(2.8, 3.)[0] > 0.);
+        let take = Sample::comp(&[(&a, false, 2.), (&b, true, 2.)], 1.);
+        assert_eq!(take.len(), 88_200);
+        assert!(take.at(0.5)[0] > 0. && take.at(1.5)[0] < 0.);
+        assert_eq!(a.len(), 16_000);
+    }
+
     #[test]
     fn stable_hit_pitch_and_fades() {
         let rate = 48_000;

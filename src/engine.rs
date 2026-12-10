@@ -25,6 +25,9 @@ pub struct Clip {
     pub velocity: [[u8; 8]; CLIP_STEPS],
     pub duration: [[u8; 8]; CLIP_STEPS],
     pub bars: u8,
+    pub warp: bool,
+    pub pitch: [[u8; 8]; CLIP_STEPS],
+    pub onset: [[u8; 8]; CLIP_STEPS],
     pub audio: Option<Sample>,
 }
 
@@ -35,6 +38,9 @@ impl Default for Clip {
             velocity: [[0; 8]; CLIP_STEPS],
             duration: [[0; 8]; CLIP_STEPS],
             bars: 1,
+            warp: false,
+            pitch: [[0; 8]; CLIP_STEPS],
+            onset: [[0; 8]; CLIP_STEPS],
             audio: None,
         }
     }
@@ -112,6 +118,7 @@ pub struct Project {
     pub mute: [bool; 4],
     pub order: [ArrangementBar; MAX_BARS],
     pub bars: usize,
+    pub follow: [bool; SCENES],
 }
 impl Project {
     pub fn blank() -> Self {
@@ -125,6 +132,7 @@ impl Project {
             mute: [false; 4],
             order: [[EMPTY; 4]; MAX_BARS],
             bars: 1,
+            follow: [false; SCENES],
         }
     }
     pub fn demo() -> Self {
@@ -178,6 +186,15 @@ impl Project {
         song.order[7][1] = EMPTY;
         song
     }
+    pub fn clip_bars(&self, scene: usize, track: usize) -> usize {
+        let clip = &self.clips[scene][track];
+        if self.follow[scene] && (track == 1 || track == 3) && clip.audio.is_none() {
+            usize::from(self.clips[scene][2].bars)
+        } else {
+            usize::from(clip.bars)
+        }
+    }
+
     pub fn sample_count(&self) -> usize {
         self.drum_samples
             .iter()
@@ -195,7 +212,7 @@ impl Project {
     }
 
     fn write_project(&self, mut out: impl Write) -> io::Result<()> {
-        out.write_all(b"LITEENABLE")?;
+        out.write_all(b"LITEENABL2")?;
         out.write_all(&self.bpm.to_le_bytes())?;
         out.write_all(&self.preset)?;
         out.write_all(&self.volume)?;
@@ -211,11 +228,16 @@ impl Project {
                 out.write_all(lane)?;
             }
             Sample::encode(clip.audio.as_ref(), &mut out)?;
+            out.write_all(&[u8::from(clip.warp)])?;
+            for lane in clip.pitch.iter().chain(&clip.onset) {
+                out.write_all(lane)?;
+            }
         }
         for drum in &self.drum_samples {
             Sample::encode(drum.as_ref(), &mut out)?;
         }
-        self.studio.write(&mut out)
+        self.studio.write(&mut out)?;
+        out.write_all(&self.follow.map(u8::from))
     }
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut input = io::BufReader::new(std::fs::File::open(path)?);
@@ -255,7 +277,7 @@ impl Project {
                     song.order[i] = [placement(scene as usize, 0); 4];
                 }
             }
-            b"LOOPLIGHT2" | b"LITEENABLE" => {
+            b"LOOPLIGHT2" | b"LITEENABLE" | b"LITEENABL2" => {
                 let [bars] = samples::read(&mut input)?;
                 song.bars = bars as usize;
                 if !(1..=MAX_BARS).contains(&song.bars) {
@@ -290,12 +312,35 @@ impl Project {
                         }
                     }
                     clip.audio = Sample::decode(&mut input, &mut budget)?;
+                    if &version == b"LITEENABL2" {
+                        let [warp] = samples::read(&mut input)?;
+                        if warp > 1 {
+                            return Err(samples::invalid());
+                        }
+                        clip.warp = warp == 1;
+                        for lane in &mut clip.pitch {
+                            *lane = samples::read(&mut input)?;
+                            if lane.iter().any(|&note| note > 128) {
+                                return Err(samples::invalid());
+                            }
+                        }
+                        for lane in &mut clip.onset {
+                            *lane = samples::read(&mut input)?;
+                        }
+                    }
                 }
                 for drum in &mut song.drum_samples {
                     *drum = Sample::decode(&mut input, &mut budget)?;
                 }
-                if &version == b"LITEENABLE" {
+                if &version != b"LOOPLIGHT2" {
                     song.studio = Studio::read(&mut input)?;
+                }
+                if &version == b"LITEENABL2" {
+                    let flags = samples::read::<SCENES>(&mut input)?;
+                    if flags.iter().any(|&v| v > 1) {
+                        return Err(samples::invalid());
+                    }
+                    song.follow = flags.map(|v| v != 0);
                 }
                 if input.read(&mut [0])? != 0 {
                     return Err(samples::invalid());
@@ -318,6 +363,9 @@ pub struct Playback {
     pub recording: bool,
     pub keys: u64,
     pub midi_notes: [u8; 128],
+    pub midi_generation: u64,
+    pub wheel_revision: u64,
+    pub count_in: Option<(std::time::Instant, u16)>,
     pub pitch_bend: i16,
     pub modulation: u8,
     pub key_base: u8,
@@ -349,6 +397,9 @@ impl Playback {
             recording: false,
             keys: 0,
             midi_notes: [0; 128],
+            midi_generation: 0,
+            wheel_revision: 0,
+            count_in: None,
             pitch_bend: 0,
             modulation: 0,
             key_base: 48,
@@ -399,6 +450,9 @@ pub struct Engine {
     keyboard: [Voice; 128],
     keyboard_mask: u128,
     automation: [f32; 13],
+    smoothed_automation: [f32; 13],
+    smooth_controls: bool,
+    control_alpha: f32,
     pub meters: [[f32; 2]; 5],
     echo: Vec<[[f32; 2]; 4]>,
     echo_position: usize,
@@ -428,6 +482,9 @@ impl Engine {
             keyboard: [Voice::default(); 128],
             keyboard_mask: 0,
             automation: [1.; 13],
+            smoothed_automation: [1.; 13],
+            smooth_controls: false,
+            control_alpha: 1. - (-1. / (0.008 * rate as f32)).exp(),
             meters: [[0.; 2]; 5],
             echo: vec![[[0.; 2]; 4]; (rate as usize * 3 / 10).max(1)],
             echo_position: 0,
@@ -441,6 +498,7 @@ impl Engine {
             self.voices = [[Voice::default(); 8]; 4];
             self.drum_strikes = [0; 8];
             self.next_step = 0.;
+            self.smooth_controls = false;
             self.master_gain = 0.86;
             self.echo.fill([[0.; 2]; 4]);
             self.echo_position = 0;
@@ -498,7 +556,38 @@ impl Engine {
         }
         self.keyboard_mask = held_notes;
         self.current = state;
+        let pos = self.position.min(self.current.song.bars * STEPS - 1);
+        self.set_mix_targets(pos / STEPS, (pos % STEPS) as f32 / STEPS as f32);
     }
+    pub fn apply_midi(&mut self, keys: &mut crate::midi::Keys, event: crate::midi::Event) {
+        let mut state = self.current.clone();
+        keys.apply(
+            event,
+            &mut state.midi_notes,
+            &mut state.pitch_bend,
+            &mut state.modulation,
+        );
+        // A repeated note-on is a new attack even if the controller omitted note-off.
+        if let crate::midi::Event::Note(_, note, velocity) = event {
+            if velocity != 0 {
+                self.keyboard_mask &= !(1_u128 << note);
+            }
+        }
+        self.update(state);
+    }
+
+    pub fn merge_midi_state(&self, update: &mut Playback) {
+        if update.midi_generation == self.current.midi_generation {
+            update.midi_notes = self.current.midi_notes;
+            if update.wheel_revision == self.current.wheel_revision {
+                update.pitch_bend = self.current.pitch_bend;
+                update.modulation = self.current.modulation;
+            }
+        } else {
+            update.midi_notes = [0; 128];
+        }
+    }
+
     pub fn scene_mask(&self) -> usize {
         self.active
             .iter()
@@ -509,6 +598,27 @@ impl Engine {
             })
             .sum()
     }
+    fn set_mix_targets(&mut self, bar: usize, fraction: f32) {
+        let song = &self.current.song;
+        self.automation = array::from_fn(|channel| {
+            let initial = match channel {
+                0..=3 => song.volume[channel],
+                4 => song.studio.master,
+                5..=8 => song.studio.pan[channel - 5],
+                _ => song.studio.send[channel - 9],
+            };
+            if self.current.arrangement && self.current.playing {
+                song.studio.gain(bar, fraction, channel, initial, song.bars)
+            } else {
+                f32::from(initial) / 100.
+            }
+        });
+        if !self.smooth_controls {
+            self.smoothed_automation = self.automation;
+            self.smooth_controls = true;
+        }
+    }
+
     fn trigger_step(&mut self) {
         let song = &self.current.song;
         let step_seconds = 15. / f64::from(song.bpm);
@@ -519,7 +629,7 @@ impl Engine {
             } else {
                 for (track, active) in self.active.iter_mut().enumerate() {
                     let scene = self.current.scene[track];
-                    let bars = song.clips[scene][track].bars as usize;
+                    let bars = song.clip_bars(scene, track);
                     let phase = if *active == EMPTY
                         || source(*active).0 != scene
                         || self.launch[track] != self.current.launch[track]
@@ -554,19 +664,8 @@ impl Engine {
         self.position = self.bar % song.bars * STEPS + self.step;
         let bar = self.bar % song.bars;
         let fraction = self.step as f32 / STEPS as f32;
-        self.automation = array::from_fn(|channel| {
-            let initial = match channel {
-                0..=3 => song.volume[channel],
-                4 => song.studio.master,
-                5..=8 => song.studio.pan[channel - 5],
-                _ => song.studio.send[channel - 9],
-            };
-            if self.current.arrangement {
-                song.studio.gain(bar, fraction, channel, initial, song.bars)
-            } else {
-                initial as f32 / 100.
-            }
-        });
+        self.set_mix_targets(bar, fraction);
+        let song = &self.current.song;
         let beat = 60. / song.bpm as f32;
         for (track, voices) in self.voices.iter_mut().enumerate() {
             let value = self.active[track];
@@ -575,7 +674,7 @@ impl Engine {
             }
             let (scene, phase) = source(value);
             let clip = &song.clips[scene][track];
-            if phase >= clip.bars as usize || clip.audio.is_some() {
+            if phase >= song.clip_bars(scene, track) || clip.audio.is_some() {
                 continue;
             }
             let offset = if self.current.arrangement {
@@ -591,7 +690,17 @@ impl Engine {
             }
             let step = phase * STEPS + local;
             self.clip_steps[track] = step;
-            let mask = clip.steps[step];
+            let follow = song.follow[scene] && (track == 1 || track == 3);
+            let generated = if follow {
+                crate::studio::follow_note(&song.clips[scene][2], step, track, song.studio.key)
+            } else {
+                None
+            };
+            let mask = if follow {
+                u8::from(generated.is_some())
+            } else {
+                clip.steps[step]
+            };
             if track == 0 && mask & 12 == 4 {
                 let open_hat = &mut voices[3];
                 open_hat.tail = open_hat.last;
@@ -602,9 +711,33 @@ impl Engine {
                 if mask & (1 << lane) == 0 {
                     continue;
                 }
-                let midi = [0, 36, 48, 60][track] + SCALE[lane] + song.studio.key;
-                let duration = clip.duration[step][lane];
-                let velocity = clip.velocity[step][lane];
+                let midi = if let Some(note) = generated {
+                    note
+                } else if track == 0 {
+                    0
+                } else {
+                    clip.pitch[step][lane]
+                        .checked_sub(1)
+                        .unwrap_or([0, 36, 48, 60][track] + SCALE[lane] + song.studio.key)
+                };
+                let duration = if follow {
+                    if track == 1 {
+                        3
+                    } else {
+                        1
+                    }
+                } else {
+                    clip.duration[step][lane]
+                };
+                let velocity = if follow {
+                    if track == 1 {
+                        83
+                    } else {
+                        67
+                    }
+                } else {
+                    clip.velocity[step][lane]
+                };
                 let preset = song.preset[track];
                 let gain = if velocity == 0 {
                     1.
@@ -654,6 +787,11 @@ impl Engine {
                     1.
                 };
                 *voice = Voice {
+                    age: if follow {
+                        0.
+                    } else {
+                        -f32::from(clip.onset[step][lane]) / 256. * step_seconds as f32
+                    },
                     midi,
                     speed,
                     preset,
@@ -680,7 +818,7 @@ impl Engine {
     }
     /// Held pitches from the Chords track, excluding release tails and inactive cells.
     /// Bit zero represents MIDI C3 so project-key changes do not rename ringing voices.
-    pub fn held_chord(&self) -> u64 {
+    pub fn held_chord(&self) -> u128 {
         let track = 2;
         let song = &self.current.song;
         let value = self.active[track];
@@ -706,8 +844,8 @@ impl Engine {
         }
         self.voices[track]
             .iter()
-            .filter(|v| v.age < v.gate && v.midi >= 48)
-            .fold(0, |mask, voice| mask | 1_u64 << (voice.midi - 48))
+            .filter(|v| v.age >= 0. && v.age < v.gate)
+            .fold(0, |mask, voice| mask | 1_u128 << voice.midi)
     }
 
     pub fn frame(&mut self) -> [f32; 2] {
@@ -719,6 +857,9 @@ impl Engine {
                 self.trigger_step();
             }
             self.next_step -= 1.;
+        }
+        for (current, target) in self.smoothed_automation.iter_mut().zip(self.automation) {
+            *current += (target - *current) * self.control_alpha;
         }
         let mut tracks = [[0.; 2]; 4];
         let song = &self.current.song;
@@ -732,7 +873,7 @@ impl Engine {
             }
             let (scene, phase) = source(self.active[track]);
             let clip = &song.clips[scene][track];
-            if phase >= clip.bars as usize {
+            if phase >= song.clip_bars(scene, track) {
                 tracks[track] = [0.; 2];
                 continue;
             }
@@ -744,13 +885,23 @@ impl Engine {
             let signal = if delayed {
                 [0.; 2]
             } else if let Some(sample) = &clip.audio {
-                let output = sample.at(self.audio_position[track]);
+                let output = if clip.warp {
+                    sample.warped_at(
+                        self.audio_position[track],
+                        f64::from(clip.bars) * 240. / f64::from(song.bpm),
+                    )
+                } else {
+                    sample.at(self.audio_position[track])
+                };
                 self.audio_position[track] += 1. / f64::from(self.rate);
                 output
             } else {
                 let mut stereo = [0.; 2];
                 for (lane, voice) in voices.iter_mut().enumerate() {
-                    let hit = if voice.age < voice.length {
+                    let hit = if voice.age < 0. {
+                        voice.age += 1. / self.rate;
+                        [0.; 2]
+                    } else if voice.age < voice.length {
                         let result = match (track, &song.drum_samples[lane]) {
                             (0, Some(sample)) => sample
                                 .at(f64::from(voice.age))
@@ -785,13 +936,13 @@ impl Engine {
                 tracks[track] = [0.; 2];
                 continue;
             }
-            let gain = self.automation[track]
+            let gain = self.smoothed_automation[track]
                 * if song.studio.route[track] != 0 {
                     song.studio.subgroup as f32 / 100.
                 } else {
                     1.
                 };
-            let pan = self.automation[track + 5] * 2. - 1.;
+            let pan = self.smoothed_automation[track + 5] * 2. - 1.;
             let current = [signal[0] * gain * (1. - pan), signal[1] * gain * (1. + pan)];
             for ch in 0..2 {
                 tracks[track][ch] += current[ch];
@@ -801,14 +952,10 @@ impl Engine {
         let key_track = self.current.key_track.max(1);
         let keyboard_audible = !song.mute[key_track]
             && (self.current.solo == 0 || self.current.solo & (1 << key_track) != 0);
-        let (level, pan) = if self.current.playing {
-            (self.automation[key_track], self.automation[key_track + 5])
-        } else {
-            (
-                f32::from(song.volume[key_track]) / 100.,
-                f32::from(song.studio.pan[key_track]) / 100.,
-            )
-        };
+        let (level, pan) = (
+            self.smoothed_automation[key_track],
+            self.smoothed_automation[key_track + 5],
+        );
         let group = if song.studio.route[key_track] == 0 {
             1.
         } else {
@@ -843,11 +990,7 @@ impl Engine {
                 *delayed = [0.; 2];
                 continue;
             }
-            let send = if self.current.playing {
-                self.automation[channel + 9]
-            } else {
-                song.studio.send[channel] as f32 * 0.01
-            };
+            let send = self.smoothed_automation[channel + 9];
             let returned = song.studio.return_level as f32 * 0.01;
             for ch in 0..2 {
                 let dry = track[ch];
@@ -856,11 +999,7 @@ impl Engine {
             }
         }
         self.echo_position = (self.echo_position + 1) % self.echo.len();
-        let master = if self.current.playing {
-            self.automation[4]
-        } else {
-            song.studio.master as f32 / 100.
-        };
+        let master = self.smoothed_automation[4];
         if master != 1. {
             for stereo in &mut tracks {
                 *stereo = stereo.map(|x| x * master);
@@ -1140,6 +1279,38 @@ mod tests {
     }
 
     #[test]
+    fn performance_projects_keep_clip_edits_and_follow_settings() {
+        let temp = Temp::new();
+        let path = temp.0.join("performance.lite-enable-live");
+        let mut song = Project::blank();
+        song.follow[3] = true;
+        song.clips[1][2].warp = true;
+        song.clips[2][1].onset[2][1] = 174;
+        song.clips[2][1].pitch[2][1] = 68;
+        song.save(&path).unwrap();
+        let read = Project::load(&path).unwrap();
+        assert!(read.follow[3] && read.clips[1][2].warp);
+        assert_eq!(read.clips[2][1].onset[2][1], 174);
+        assert_eq!(read.clips[2][1].pitch[2][1], 68);
+    }
+
+    #[test]
+    fn timed_input_retriggers_and_releases_a_voice() {
+        let mut engine = Engine::new(8000);
+        let mut keys = crate::midi::Keys::default();
+        engine.apply_midi(&mut keys, crate::midi::Event::Note(0, 48, 100));
+        for _ in 0..20 {
+            engine.frame();
+        }
+        assert!(engine.keyboard[48].age > 0.);
+        engine.apply_midi(&mut keys, crate::midi::Event::Note(0, 48, 76));
+        assert_eq!(engine.keyboard[48].age, 0.);
+        engine.frame();
+        engine.apply_midi(&mut keys, crate::midi::Event::Note(0, 48, 0));
+        assert!(engine.keyboard[48].gate.is_finite());
+    }
+
+    #[test]
     fn mute_advances_the_audio_cursor() {
         let mut song = Project::blank();
         song.clips[0][0].audio = Some(Sample::recorded(8000, vec![[1000; 2]; 8000]));
@@ -1241,7 +1412,7 @@ mod tests {
         engine.update(playback.clone());
         engine.frame();
         assert_eq!(
-            studio::chord(engine.held_chord(), 48).as_deref(),
+            studio::chord_notes(engine.held_chord(), 0).as_deref(),
             Some("Dm")
         );
         playback.solo = 1;
@@ -1250,7 +1421,7 @@ mod tests {
         playback.solo = 4;
         engine.update(playback.clone());
         assert_eq!(
-            studio::chord(engine.held_chord(), 48).as_deref(),
+            studio::chord_notes(engine.held_chord(), 0).as_deref(),
             Some("Dm")
         );
         for _ in 0..1010 {

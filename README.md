@@ -34,9 +34,34 @@ The modulation wheel (CC1) adds vibrato and brightness. The on-screen
 **Pitch** and **Mod** controls work by click and drag. Pitch returns to
 center when released and Mod stays where you leave it.
 
+Choose a scene and keyboard track, then click **Record MIDI**. Play after
+the one-bar count-in. **Finish MIDI take** saves the overdub to that
+scene's clip, and recording finishes automatically after four bars.
+**Quantize** snaps starts to the nearest sixteenth note. With quantize
+off, starts keep their timing within the step. Note lengths use the
+sixteenth-note grid, with up to eight note starts per step.
+
+Turn on **Chord follow** for the selected scene to play a bass line and
+arpeggio from its Chords clip. Select a pad preset for the Chords track
+to use it as the sustained layer. Turn follow off to play the original
+Bass and Lead patterns again.
+
+### Audio warp and take comping
+
+Use **Warp** on an audio clip to fit its audio to the clip's bar length
+at the project tempo while keeping its pitch. The original audio stays
+available when you turn warp off. Warp uses short overlapping grains,
+which can soften sharp transients at large tempo changes.
+
+Record or import takes on the same track in different scenes. Select a
+destination scene and click **Comp takes**. Enter one source scene number
+per bar. For example, in scene 3, entering `1 2` copies bar one from
+scene 1 and bar two from scene 2 onto the selected track in scene 3.
+The result is a new audio clip and preserves the source clips.
+
 ## Projects and export
 
-Older Looplight projects are accepted. New projects use the `.lite-enable-live` extension. **Mix WAV** exports a stereo mix, and **Stems** exports four aligned stereo WAVs. The console’s solo switches are live audition controls. Project mute, levels, routing, echo and automation are used for rendering.
+Older Looplight projects are accepted. New projects use the `.lite-enable-live` extension. Opening, saving, importing WAVs and analyzing drum pitch run in the background. **Mix WAV** exports a stereo mix, and **Stems** exports four aligned stereo WAVs. The console’s solo switches are live audition controls. Project mute, levels, routing, echo and automation are used for rendering.
 
 ```sh
 lite-enable-live --render-demo demo.wav

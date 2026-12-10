@@ -29,20 +29,26 @@ pub fn key_note(key: u8) -> Option<u8> {
     None
 }
 
-pub fn chord(mask: u64, base: u8) -> Option<String> {
-    chord_notes(u128::from(mask), base)
+pub fn chord_notes(mask: u128, base: u8) -> Option<String> {
+    let (root, name, bass) = identify_chord(mask, base)?;
+    let label = format!("{}{name}", NOTES[root as usize]);
+    Some(if root == bass {
+        label
+    } else {
+        format!("{label}/{}", NOTES[bass as usize])
+    })
 }
 
-pub fn chord_notes(mask: u128, base: u8) -> Option<String> {
+fn identify_chord(mask: u128, base: u8) -> Option<(u8, &'static str, u8)> {
     if mask == 0 {
         return None;
     }
     let bass = ((u32::from(base) + mask.trailing_zeros()) % 12) as u8;
     let mut pitches = 0_u16;
-    for note in 0..128 {
-        if mask & (1 << note) != 0 {
-            pitches |= 1 << ((base as usize + note) % 12);
-        }
+    let mut held = mask;
+    while held != 0 {
+        pitches |= 1 << ((u32::from(base) + held.trailing_zeros()) % 12);
+        held &= held - 1;
     }
     let shapes: &[(&str, &[u8])] = &[
         ("maj9", &[0, 2, 4, 7, 11]),
@@ -75,12 +81,7 @@ pub fn chord_notes(mask: u128, base: u8) -> Option<String> {
                 .iter()
                 .fold(0, |bits, &tone| bits | (1 << ((root + tone) % 12)));
             if bits == pitches {
-                let label = format!("{}{name}", NOTES[root as usize]);
-                return Some(if root == bass {
-                    label
-                } else {
-                    format!("{label}/{}", NOTES[bass as usize])
-                });
+                return Some((root, name, bass));
             }
         }
     }
@@ -96,6 +97,35 @@ pub fn note_labels(mask: u128, base: u8) -> String {
         })
         .collect::<Vec<_>>()
         .join("  ·  ")
+}
+
+pub fn follow_note(clip: &Clip, step: usize, track: usize, key: u8) -> Option<u8> {
+    let interval = if track == 1 { 4 } else { 2 };
+    if !step.is_multiple_of(interval) || clip.audio.is_some() {
+        return None;
+    }
+    let start = (0..=step).rev().find(|&i| clip.steps[i] != 0)?;
+    let mut pitches = [0; 8];
+    let mut count = 0;
+    for (lane, &scale) in crate::engine::SCALE.iter().enumerate() {
+        if clip.steps[start] & (1 << lane) != 0 {
+            pitches[count] = clip.pitch[start][lane]
+                .checked_sub(1)
+                .unwrap_or(48 + key + scale);
+            count += 1;
+        }
+    }
+    pitches[..count].sort_unstable();
+    if track == 1 {
+        // An inversion changes the lowest voice while preserving the chord root.
+        let mask = pitches[..count]
+            .iter()
+            .fold(0_u128, |mask, &note| mask | (1 << note));
+        let root = identify_chord(mask, 0).map_or(pitches[0] % 12, |(root, _, _)| root);
+        Some(36 + root)
+    } else {
+        Some(60 + pitches[(step / interval) % count] % 12)
+    }
 }
 
 pub fn progression(index: usize) -> Clip {
@@ -261,18 +291,27 @@ pub fn drum_speed(source: f32, key: u8, degree: u8) -> f32 {
 mod tests {
     use super::*;
     #[test]
+    fn follow_uses_latest_chord_and_track_rhythm() {
+        let clip = progression(0);
+        assert_eq!(follow_note(&clip, 0, 1, 0), Some(36));
+        assert_eq!(follow_note(&clip, 1, 1, 0), None);
+        assert_ne!(follow_note(&clip, 0, 3, 0), follow_note(&clip, 2, 3, 0));
+        assert_ne!(follow_note(&clip, 0, 1, 0), follow_note(&clip, 16, 1, 0));
+    }
+
+    #[test]
     fn chord_and_keyboard() {
         assert_eq!(key_note(b'q'), Some(0));
         assert!(key_note(b'/').unwrap() > 36);
         assert_eq!(key_note(b'9'), Some(20));
-        assert_eq!(chord(1 | 1 << 4 | 1 << 7, 48).as_deref(), Some("C"));
-        assert_eq!(chord(1 | 1 << 3 | 1 << 8, 52).as_deref(), Some("C/E"));
+        assert_eq!(chord_notes(1 | 1 << 4 | 1 << 7, 48).as_deref(), Some("C"));
+        assert_eq!(chord_notes(1 | 1 << 3 | 1 << 8, 52).as_deref(), Some("C/E"));
         assert_eq!(
-            chord(1 | 1 << 4 | 1 << 7 | 1 << 14, 48).as_deref(),
+            chord_notes(1 | 1 << 4 | 1 << 7 | 1 << 14, 48).as_deref(),
             Some("Cadd9")
         );
         assert_eq!(
-            chord(1 | 1 << 4 | 1 << 7 | 1 << 10 | 1 << 14, 48).as_deref(),
+            chord_notes(1 | 1 << 4 | 1 << 7 | 1 << 10 | 1 << 14, 48).as_deref(),
             Some("C9")
         );
         assert_eq!(note_labels(1 | 1 << 1 | 1 << 12, 48), "C3  ·  C#3  ·  C4");

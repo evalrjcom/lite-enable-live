@@ -4,6 +4,7 @@ mod audio;
 mod engine;
 mod instruments;
 mod midi;
+mod performance;
 mod samples;
 mod studio;
 mod ui;

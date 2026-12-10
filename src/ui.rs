@@ -1,4 +1,5 @@
 use crate::midi;
+use crate::performance::Take;
 use crate::{audio::Capture, studio};
 use crate::{
     audio::Monitor,
@@ -14,6 +15,7 @@ use fltk::{
     frame::Frame,
     prelude::*,
 };
+use std::time::Instant;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -74,7 +76,10 @@ struct Ui {
     automation_channel: usize,
     arrangement_copy: Option<(u8, u8, u8)>,
     preset_menu: Option<usize>,
-    live_chord: u64,
+    live_chord: u128,
+    midi_take: Option<Take>,
+    midi_snap: bool,
+    work: Option<mpsc::Receiver<Result<FileResult, String>>>,
     track: usize,
     scene: usize,
     status: String,
@@ -122,6 +127,8 @@ impl Ui {
         self.playback = Playback {
             restart: self.playback.restart.wrapping_add(1),
             midi_notes: self.playback.midi_notes,
+            midi_generation: self.playback.midi_generation,
+            wheel_revision: self.playback.wheel_revision,
             pitch_bend: self.playback.pitch_bend,
             modulation: self.playback.modulation,
             ..Playback::new(song)
@@ -221,7 +228,11 @@ impl Ui {
         self.status = format!("{} · launches on the next bar", NAMES[scene]);
     }
     fn file(&mut self, action: usize) {
-        if self.jam.is_some() || (action >= 3 && self.export.is_some()) {
+        if self.jam.is_some()
+            || self.midi_take.is_some()
+            || self.work.is_some()
+            || (action >= 3 && self.export.is_some())
+        {
             return;
         }
         let (mode, filter, title, extension) = match action {
@@ -279,18 +290,16 @@ impl Ui {
         }
         let name = filename(&path);
         match action {
-            1 => match Project::load(&path) {
-                Ok(song) => {
-                    self.replace(song);
-                    self.status = format!("Opened {name}");
-                }
-                Err(e) => self.status = format!("Open failed: {e}"),
-            },
+            1 => self.start_file_work("Opening project…", move || {
+                let song = Project::load(&path).map_err(|e| format!("Open failed: {e}"))?;
+                Ok(FileResult::Opened(Box::new(song), name))
+            }),
             2 => {
-                self.status = match self.playback.song.save(&path) {
-                    Ok(()) => format!("Saved {name}"),
-                    Err(e) => format!("Save failed: {e}"),
-                }
+                let song = self.playback.song.clone();
+                self.start_file_work("Saving project…", move || {
+                    song.save(&path).map_err(|e| format!("Save failed: {e}"))?;
+                    Ok(FileResult::Message(format!("Saved {name}")))
+                });
             }
             _ => {
                 let (tx, rx) = mpsc::channel();
@@ -317,58 +326,217 @@ impl Ui {
             7 - row
         }
     }
+    fn start_file_work(
+        &mut self,
+        status: &str,
+        job: impl FnOnce() -> Result<FileResult, String> + Send + 'static,
+    ) {
+        if self.work.is_some() {
+            self.status = "Another file operation is in progress".into();
+            return;
+        }
+        let (send, recv) = mpsc::channel();
+        self.work = Some(recv);
+        self.status = status.into();
+        std::thread::spawn(move || {
+            let _ = send.send(job());
+        });
+    }
+
     fn import(&mut self, path: &Path, target: ImportTarget) {
-        match Sample::load(path) {
-            Ok(sample) => {
-                let song = &self.playback.song;
-                let old = match target {
-                    ImportTarget::Clip(scene, track) => &song.clips[scene][track].audio,
-                    ImportTarget::Drum(pad) => &song.drum_samples[pad],
-                };
-                if song.sample_count() - old.as_ref().map_or(0, Sample::len) + sample.len()
-                    > SAMPLE_BUDGET
-                {
-                    self.status = "Project sample memory limit reached".into();
-                    return;
-                }
-                self.checkpoint();
-                self.status = format!("Loaded {}", sample.name);
-                match target {
-                    ImportTarget::Clip(scene, track) => {
-                        let bars =
-                            (sample.duration() * self.playback.song.bpm as f32 / 240.).ceil() as u8;
-                        let clip = &mut self.playback.song.clips[scene][track];
-                        clip.bars = bars.clamp(1, CLIP_BARS as u8);
-                        if bars > CLIP_BARS as u8 {
-                            self.status = format!(
-                                "Loaded {} · playback uses the first four bars at this tempo",
-                                sample.name
-                            );
-                        }
-                        clip.audio = Some(sample);
-                        self.track = track;
-                        self.scene = scene;
-                        self.clip_page = 0;
-                        self.note = None;
-                    }
-                    ImportTarget::Drum(pad) => {
-                        self.playback.song.studio.drum_hz[pad] =
-                            sample.pitch().map_or(0, |hz| (hz * 10.).round() as u16);
-                        self.playback.song.studio.drum_source[pad] = 255;
-                        self.playback.song.drum_samples[pad] = Some(sample);
-                    }
-                }
-                self.publish();
+        let path = path.to_owned();
+        self.start_file_work("Reading WAV…", move || {
+            let sample = Sample::load(&path).map_err(|e| format!("WAV import failed: {e}"))?;
+            let hz = if matches!(target, ImportTarget::Drum(_)) {
+                sample.pitch().map_or(0, |hz| (hz * 10.).round() as u16)
+            } else {
+                0
+            };
+            Ok(FileResult::Imported(sample, target, hz))
+        });
+    }
+
+    fn finish_file_work(&mut self) -> bool {
+        let Some(work) = &self.work else {
+            return false;
+        };
+        let result = match work.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("File worker ended unexpectedly".into()),
+        };
+        self.work = None;
+        match result {
+            Ok(FileResult::Opened(song, name)) => {
+                self.replace(*song);
+                self.status = format!("Opened {name}");
             }
-            Err(e) => self.status = format!("WAV import failed: {e}"),
+            Ok(FileResult::Message(message)) | Err(message) => self.status = message,
+            Ok(FileResult::Imported(sample, ImportTarget::Clip(scene, track), _)) => {
+                let name = sample.name.clone();
+                if self.place_take(sample, scene, track) {
+                    self.status = format!("Loaded {name}");
+                }
+            }
+            Ok(FileResult::Imported(sample, ImportTarget::Drum(pad), hz)) => {
+                let song = &self.playback.song;
+                let old = song.drum_samples[pad].as_ref().map_or(0, Sample::len);
+                if song.sample_count() - old + sample.len() > SAMPLE_BUDGET {
+                    self.status = "Project sample memory limit reached".into();
+                } else {
+                    self.checkpoint();
+                    self.status = format!("Loaded {}", sample.name);
+                    self.playback.song.studio.drum_hz[pad] = hz;
+                    self.playback.song.studio.drum_source[pad] = 255;
+                    self.playback.song.drum_samples[pad] = Some(sample);
+                }
+            }
+        }
+        self.publish();
+        true
+    }
+
+    fn comp_audio(&mut self) {
+        if self.work.is_some() || self.midi_take.is_some() {
+            return;
+        }
+        if !self
+            .playback
+            .song
+            .clips
+            .iter()
+            .enumerate()
+            .any(|(i, clips)| i != self.scene && clips[self.track].audio.is_some())
+        {
+            return;
+        }
+        let Some(value)=dialog::input_default("Enter up to four scene numbers, one source take per bar (1–4). The result goes in the selected scene.","1 2") else {return;};
+        let scenes = value
+            .split_whitespace()
+            .map(str::parse::<usize>)
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(scenes) = scenes else {
+            self.status = "Enter scene numbers from 1 to 4".into();
+            return;
+        };
+        if scenes.is_empty()
+            || scenes.len() > 4
+            || scenes
+                .iter()
+                .any(|&scene| !(1..=SCENES).contains(&scene) || scene - 1 == self.scene)
+        {
+            self.status = "Choose one to four source bars from other scenes".into();
+            return;
+        }
+        let song = &self.playback.song;
+        let scene = self.scene;
+        let track = self.track;
+        let length = 240. / f64::from(song.bpm);
+        if length * scenes.len() as f64 > 16. {
+            self.status = "Comp exceeds the 16-second audio limit".into();
+            return;
+        }
+        let mut sources = Vec::new();
+        for (index, slot) in scenes.into_iter().enumerate() {
+            let clip = &song.clips[slot - 1][track];
+            let Some(sample) = clip.audio.clone() else {
+                self.status = format!("Scene {slot} has no audio on this track");
+                return;
+            };
+            let target = length * f64::from(clip.bars);
+            if index as f64 * length
+                >= if clip.warp {
+                    target
+                } else {
+                    f64::from(sample.duration()).min(target)
+                }
+            {
+                self.status = format!("Scene {slot} is too short for bar {}", index + 1);
+                return;
+            }
+            sources.push((sample, clip.warp, target));
+        }
+        self.start_file_work("Comping audio…", move || {
+            let takes = sources
+                .iter()
+                .map(|(sample, warp, target)| (sample, *warp, *target))
+                .collect::<Vec<_>>();
+            Ok(FileResult::Imported(
+                Sample::comp(&takes, length),
+                ImportTarget::Clip(scene, track),
+                0,
+            ))
+        });
+    }
+
+    fn record_midi(&mut self) {
+        if let Some(take) = self.midi_take.take() {
+            let now = Instant::now();
+            self.playback.count_in = None;
+            if now < take.start {
+                self.status = "MIDI count-in cancelled".into();
+                self.publish();
+                return;
+            }
+            let (scene, track) = (take.scene, take.track);
+            let clip = take.finish(now);
+            self.checkpoint();
+            self.playback.song.clips[scene][track] = clip;
+            self.status = "MIDI take added to scene".into();
+            self.publish();
+            return;
+        }
+        if !self.audio_ready || self.monitor.failed.load(Ordering::Relaxed) || self.work.is_some() {
+            self.status = "MIDI capture needs an idle project and audio output".into();
+            return;
+        }
+        let track = self.playback.key_track;
+        let song = &self.playback.song;
+        let clip = song.clips[self.scene][track].clone();
+        if clip.audio.is_some() {
+            self.status = "Choose a note clip for MIDI capture".into();
+            return;
+        }
+        let now = Instant::now();
+        let take = Take::new(
+            self.scene,
+            track,
+            clip,
+            song.bpm,
+            song.studio.key,
+            self.midi_snap,
+            now,
+        );
+        self.playback.count_in = Some((now, song.bpm));
+        self.midi_take = Some(take);
+        self.status = "One-bar count-in · recording up to four bars".into();
+        self.publish();
+    }
+
+    fn observe_midi_take(&mut self) {
+        if let Some(take) = &mut self.midi_take {
+            let mut notes = self.playback.midi_notes;
+            let on_screen = u128::from(self.playback.keys) << self.playback.key_base;
+            for (note, velocity) in notes.iter_mut().enumerate() {
+                if on_screen & (1_u128 << note) != 0 {
+                    *velocity = (*velocity).max(108);
+                }
+            }
+            take.update(Instant::now(), &notes);
         }
     }
     fn record_input(&mut self) {
         if let Some((capture, scene, track)) = self.capture.take() {
             match capture.finish() {
-                Ok(sample) => self.place_take(sample, scene, track),
+                Ok(sample) => {
+                    self.place_take(sample, scene, track);
+                }
                 Err(error) => self.status = format!("Recording failed: {error}"),
             }
+            return;
+        }
+        if self.work.is_some() {
+            self.status = "Wait for the file operation to finish".into();
             return;
         }
         if self.playback.song.clips[self.scene][self.track]
@@ -392,7 +560,7 @@ impl Ui {
             Err(e) => self.status = format!("Input unavailable: {e}"),
         }
     }
-    fn place_take(&mut self, sample: Sample, scene: usize, track: usize) {
+    fn place_take(&mut self, sample: Sample, scene: usize, track: usize) -> bool {
         let song = &mut self.playback.song;
         let old = song.clips[scene][track]
             .audio
@@ -400,7 +568,7 @@ impl Ui {
             .map_or(0, Sample::len);
         if song.sample_count() - old + sample.len() > SAMPLE_BUDGET {
             self.status = "Project sample memory limit reached".into();
-            return;
+            return false;
         }
         self.checkpoint();
         let song = &mut self.playback.song;
@@ -408,6 +576,7 @@ impl Ui {
         let clip = &mut song.clips[scene][track];
         clip.bars = bars.clamp(1, CLIP_BARS as u8);
         clip.audio = Some(sample);
+        clip.warp = false;
         self.scene = scene;
         self.track = track;
         self.clip_page = 0;
@@ -418,6 +587,7 @@ impl Ui {
             "Audio clip saved · Undo restores the previous take".into()
         };
         self.publish();
+        true
     }
     fn edit_audio(&mut self, split: bool) {
         let Some(sample) = self.playback.song.clips[self.scene][self.track]
@@ -471,6 +641,7 @@ impl Ui {
                     clip.bars = ((audio.duration() * song.bpm as f32 / 240.).ceil() as u8)
                         .clamp(1, CLIP_BARS as u8);
                     clip.audio = Some(audio);
+                    clip.warp = false;
                 }
                 self.status = format!("Split audio · second half in {}", NAMES[scene]);
                 self.clip_page = 0;
@@ -487,6 +658,7 @@ impl Ui {
     }
     fn sync_keys(&mut self) {
         self.playback.keys = self.typing | self.mouse_note.map_or(0, |n| 1_u64 << n);
+        self.observe_midi_take();
         self.publish();
     }
     fn keyboard_enabled(&self) -> bool {
@@ -540,6 +712,22 @@ impl Ui {
     }
     fn studio_click(&mut self, x: i32, y: i32, right: bool) {
         if self.view == 2 {
+            if (537..572).contains(&y) {
+                if (28..180).contains(&x) {
+                    self.record_midi();
+                    return;
+                }
+                if (190..348).contains(&x) {
+                    self.midi_snap ^= true;
+                    return;
+                }
+                if (358..522).contains(&x) {
+                    self.checkpoint();
+                    self.playback.song.follow[self.scene] ^= true;
+                    self.publish();
+                    return;
+                }
+            }
             if (630..669).contains(&y) && (28..1038).contains(&x) && (x - 28) % 202 < 194 {
                 let index = ((x - 28) / 202) as usize;
                 let clip = &self.playback.song.clips[self.scene][2];
@@ -704,6 +892,8 @@ impl Ui {
         self.checkpoint();
         let clip = &mut self.playback.song.clips[self.scene][self.track];
         clip.steps[step] ^= 1 << lane;
+        clip.pitch[step][lane] = 0;
+        clip.onset[step][lane] = 0;
         clip.duration[step][lane] = if present { 0 } else { 2 };
         clip.velocity[step][lane] = if present { 0 } else { 100 };
         self.note = (!present).then_some((step, lane));
@@ -770,19 +960,25 @@ impl Ui {
 
     fn launcher_chord(&self) -> Option<String> {
         if self.playback.playing {
-            return studio::chord(self.live_chord, 48);
+            return studio::chord_notes(self.live_chord, 0);
         }
         let clip = &self.playback.song.clips[self.scene][2];
         if clip.audio.is_some() {
             return None;
         }
         let at = |step: usize| {
+            let root = 48 + self.playback.song.studio.key;
             let mask = engine::SCALE
                 .iter()
                 .enumerate()
                 .filter(|(lane, _)| clip.steps[step] & (1 << lane) != 0)
-                .fold(0, |mask, (_, degree)| mask | 1_u64 << degree);
-            studio::chord(mask, 48 + self.playback.song.studio.key)
+                .fold(0_u128, |mask, (lane, &degree)| {
+                    let note = clip.pitch[step][lane]
+                        .checked_sub(1)
+                        .unwrap_or(root + degree);
+                    mask | 1_u128 << note
+                });
+            studio::chord_notes(mask, 0)
         };
         if self.track == 2 {
             if let Some((step, _)) = self.note {
@@ -845,7 +1041,12 @@ impl Ui {
                 self.midi_input = None;
                 self.status = "MIDI disconnected".into();
             }
-            Ok(n) if n <= ports.len() => match midi::Input::connect(input, &ports[n - 1].0) {
+            Ok(n) if n <= ports.len() => match midi::Input::connect(
+                input,
+                &ports[n - 1].0,
+                self.playback.midi_generation.wrapping_add(1),
+                self.monitor.midi_tx.clone(),
+            ) {
                 Ok(connection) => {
                     self.midi_input = Some(connection);
                     self.status = format!("MIDI input · {}", ports[n - 1].1);
@@ -860,6 +1061,7 @@ impl Ui {
                 return;
             }
         }
+        self.playback.midi_generation = self.playback.midi_generation.wrapping_add(1);
         self.playback.midi_notes = [0; 128];
         self.playback.pitch_bend = 0;
         self.playback.modulation = 0;
@@ -867,6 +1069,7 @@ impl Ui {
     }
 
     fn move_wheel(&mut self, pitch: bool, x: i32) {
+        self.playback.wheel_revision = self.playback.wheel_revision.wrapping_add(1);
         if pitch {
             self.playback.pitch_bend = ((x - 667) * 205).clamp(-8192, 8191) as i16;
         } else {
@@ -1025,7 +1228,12 @@ impl Ui {
                     self.playback.song.bpm =
                         (self.playback.song.bpm as i32 + delta).clamp(40, 240) as u16;
                 }
-                664..=729 if self.jam.is_none() && self.capture.is_none() => {
+                664..=729
+                    if self.jam.is_none()
+                        && self.capture.is_none()
+                        && self.work.is_none()
+                        && self.midi_take.is_none() =>
+                {
                     if dialog::choice2_default("Start a blank project?", "Cancel", "New", "")
                         == Some(1)
                     {
@@ -1055,7 +1263,12 @@ impl Ui {
                     self.note = None;
                 }
             }
-        } else if (400..560).contains(&y) && (144..848).contains(&x) {
+        } else if self.playback.song.clips[self.scene][self.track]
+            .audio
+            .is_none()
+            && (400..560).contains(&y)
+            && (144..848).contains(&x)
+        {
             let step = self.clip_page * STEPS + ((x - 144) / 44) as usize;
             let lane = self.lane(((y - 400) / 20) as usize);
             self.edit_note(step, lane, right);
@@ -1101,11 +1314,21 @@ impl Ui {
             .audio
             .is_some()
             && (518..552).contains(&y)
-            && (28..260).contains(&x)
+            && (28..518).contains(&x)
         {
-            self.edit_audio(x >= 142);
+            match x {
+                28..=137 => self.edit_audio(false),
+                142..=259 => self.edit_audio(true),
+                265..=385 => {
+                    self.checkpoint();
+                    self.playback.song.clips[self.scene][self.track].warp ^= true;
+                }
+
+                _ => {}
+            }
         } else if (356..387).contains(&y) {
             match x {
+                866..=1031 => self.comp_audio(),
                 306..=378 => self.choose_wav(ImportTarget::Clip(self.scene, self.track)),
                 386..=447 => {
                     self.checkpoint();
@@ -1167,8 +1390,7 @@ impl Ui {
                     song.order[song.bars] = std::array::from_fn(|track| {
                         engine::placement(
                             self.scene,
-                            self.clip_page
-                                .min(song.clips[self.scene][track].bars as usize - 1),
+                            self.clip_page.min(song.clip_bars(self.scene, track) - 1),
                         )
                     });
                     song.studio.offset[song.bars] = [0; 4];
@@ -1218,9 +1440,7 @@ impl Ui {
                         let step = &mut song.studio.offset[bar][track];
                         *step = (*step + if right { 15 } else { 1 }) % 16;
                     } else {
-                        let phase = self
-                            .clip_page
-                            .min(song.clips[self.scene][track].bars as usize - 1);
+                        let phase = self.clip_page.min(song.clip_bars(self.scene, track) - 1);
                         song.order[bar][track] = if right {
                             EMPTY
                         } else {
@@ -1760,6 +1980,45 @@ impl Ui {
                 Align::Left,
             );
             self.paint_keyboard();
+            button(
+                if self.midi_take.is_some() {
+                    "Finish MIDI take"
+                } else {
+                    "Record MIDI"
+                },
+                28,
+                537,
+                152,
+                35,
+                MINT,
+                BG,
+            );
+            button(
+                if self.midi_snap {
+                    "Quantize · On"
+                } else {
+                    "Quantize · Off"
+                },
+                190,
+                537,
+                158,
+                35,
+                TILE,
+                INK,
+            );
+            button(
+                if song.follow[self.scene] {
+                    "Chord follow · On"
+                } else {
+                    "Chord follow · Off"
+                },
+                358,
+                537,
+                164,
+                35,
+                TILE,
+                INK,
+            );
             text(
                 &format!(
                     "Progressions · {} minor · {}",
@@ -2073,6 +2332,14 @@ impl Ui {
         ] {
             button(label, x, 356, w, 31, TILE, INK);
         }
+        if song
+            .clips
+            .iter()
+            .enumerate()
+            .any(|(i, clips)| i != self.scene && clips[self.track].audio.is_some())
+        {
+            button("Comp takes", 866, 356, 166, 31, TILE, INK);
+        }
         if let Some(sample) = &clip.audio {
             rect(28, 400, 820, 160, PANEL);
             text(
@@ -2188,7 +2455,12 @@ impl Ui {
                     if end <= start {
                         continue;
                     }
-                    let x = 144 + (start - first) as i32 * 44;
+                    let offset = if start == step {
+                        i32::from(clip.onset[step][lane]) * 44 / 256
+                    } else {
+                        0
+                    };
+                    let x = 144 + (start - first) as i32 * 44 + offset;
                     let y = 400 + self.lane(lane) as i32 * 20;
                     let selected = self.note == Some((step, lane));
                     let velocity =
@@ -2201,10 +2473,26 @@ impl Ui {
                     rect(
                         x,
                         y + 18 - h,
-                        (end - start) as i32 * 44 - 2,
+                        ((end - start) as i32 * 44 - 2 - offset).max(1),
                         h,
                         if selected { INK } else { accent },
                     );
+                    if start == step {
+                        if let Some(note) = clip.pitch[step][lane].checked_sub(1) {
+                            let width = ((end - start) as i32 * 44 - offset).clamp(1, 35);
+                            text(
+                                &studio::note_labels(1_u128 << note, 0),
+                                x,
+                                y,
+                                width,
+                                18,
+                                10,
+                                BG,
+                                true,
+                                Align::Left,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2418,6 +2706,16 @@ impl Ui {
         if song.clips[self.scene][self.track].audio.is_some() {
             button("Trim / fade", 28, 518, 110, 34, TILE, INK);
             button("Split", 142, 518, 118, 34, TILE, INK);
+            let warp = song.clips[self.scene][self.track].warp;
+            button(
+                if warp { "Warp on" } else { "Warp off" },
+                265,
+                518,
+                121,
+                34,
+                if warp { MINT } else { TILE },
+                if warp { BG } else { INK },
+            );
         }
         if let Some(highlight) = self.preset_menu {
             let bank = BANKS[self.track];
@@ -2455,6 +2753,12 @@ impl Ui {
         text(status, 695, 755, 337, 40, 12, DIM, false, Align::Right);
     }
 }
+enum FileResult {
+    Opened(Box<Project>, String),
+    Message(String),
+    Imported(Sample, ImportTarget, u16),
+}
+
 #[derive(Clone, Copy)]
 enum ImportTarget {
     Clip(usize, usize),
@@ -2643,6 +2947,9 @@ pub fn attach(
         arrangement_copy: None,
         preset_menu: None,
         live_chord: 0,
+        midi_take: None,
+        midi_snap: true,
+        work: None,
         tx,
         monitor,
         audio_status: audio_status.clone(),
@@ -2719,6 +3026,8 @@ pub fn attach(
                     state.wheel_drag = None;
                     if pitch {
                         state.playback.pitch_bend = 0;
+                        state.playback.wheel_revision =
+                            state.playback.wheel_revision.wrapping_add(1);
                         state.publish();
                     }
                 } else {
@@ -2753,6 +3062,7 @@ pub fn attach(
                 state.keyboard_menu = None;
                 if state.wheel_drag.take() == Some(true) {
                     state.playback.pitch_bend = 0;
+                    state.playback.wheel_revision = state.playback.wheel_revision.wrapping_add(1);
                 }
                 widget.redraw();
                 state.typing = 0;
@@ -2851,16 +3161,28 @@ pub fn attach(
             let Ui {
                 midi_input,
                 playback,
+                midi_take,
                 ..
             } = &mut *ui;
             if let Some(input) = midi_input {
+                let on_screen = u128::from(playback.keys) << playback.key_base;
                 match input.read(
                     &mut playback.midi_notes,
                     &mut playback.pitch_bend,
                     &mut playback.modulation,
+                    |at, notes| {
+                        if let Some(take) = midi_take {
+                            let mut notes = *notes;
+                            for (note, vel) in notes.iter_mut().enumerate() {
+                                if on_screen & (1_u128 << note) != 0 {
+                                    *vel = (*vel).max(108);
+                                }
+                            }
+                            take.update(at, &notes);
+                        }
+                    },
                 ) {
                     Ok(true) => {
-                        ui.publish();
                         if ui.keyboard_enabled() {
                             midi_frame.redraw();
                         }
@@ -2869,6 +3191,7 @@ pub fn attach(
                     Err(error) => {
                         // Release all hardware notes after losing the input stream.
                         ui.midi_input = None;
+                        ui.playback.midi_generation = ui.playback.midi_generation.wrapping_add(1);
                         ui.playback.midi_notes = [0; 128];
                         ui.playback.pitch_bend = 0;
                         ui.playback.modulation = 0;
@@ -2893,13 +3216,25 @@ pub fn attach(
             if state.pending {
                 state.publish();
             }
+            let finished = state.finish_file_work();
+            state.observe_midi_take();
+            if state
+                .midi_take
+                .as_ref()
+                .is_some_and(|take| take.complete(Instant::now()))
+            {
+                state.record_midi();
+            }
             let position = state.monitor.step.load(Ordering::Relaxed);
-            let mut redraw = state.view == 1
+            let mut redraw = finished
+                || state.midi_take.is_some()
+                || state.view == 1
                 || limit
                 || state.playhead != position
                 || state.monitor.failed.load(Ordering::Relaxed);
             state.playhead = position;
-            let chord = state.monitor.chord.load(Ordering::Relaxed);
+            let chord = u128::from(state.monitor.chord[0].load(Ordering::Relaxed))
+                | (u128::from(state.monitor.chord[1].load(Ordering::Relaxed)) << 64);
             redraw |= chord != state.live_chord;
             state.live_chord = chord;
             let steps = state.monitor.clip_steps.load(Ordering::Relaxed);

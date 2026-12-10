@@ -156,6 +156,9 @@ pub struct Synth {
     rng: u32,
     increment: [f32; 5],
     pitch_delta: f32,
+    target_pitch: f32,
+    target_modulation: f32,
+    expression_alpha: f32,
     modulation: f32,
     bands: [usize; 5],
     low: f32,
@@ -182,6 +185,7 @@ impl Synth {
             motion_step,
             rng: hz.to_bits() ^ 0xa49a_f3d5,
             increment,
+            expression_alpha: 1. - (-1. / (0.006 * rate)).exp(),
             bands: increment.map(|step| wavetable_band(step * 1.007)),
             low: filter_coefficient(p.low, rate),
             high: filter_coefficient(p.low + (p.high - p.low) * velocity.clamp(0.2, 1.), rate),
@@ -194,9 +198,9 @@ impl Synth {
     }
 
     pub fn set_expression(&mut self, pitch: f32, modulation: f32) {
-        if self.pitch_delta != pitch - 1. || self.modulation != modulation {
-            self.pitch_delta = pitch - 1.;
-            self.modulation = modulation;
+        if self.target_pitch != pitch - 1. || self.target_modulation != modulation {
+            self.target_pitch = pitch - 1.;
+            self.target_modulation = modulation;
             self.bands = self
                 .increment
                 .map(|step| wavetable_band((step * pitch * 1.03).min(0.46)));
@@ -211,6 +215,8 @@ impl Synth {
         t: f32,
         gate: f32,
     ) -> [f32; 2] {
+        self.pitch_delta += (self.target_pitch - self.pitch_delta) * self.expression_alpha;
+        self.modulation += (self.target_modulation - self.modulation) * self.expression_alpha;
         let p = patch(track, index);
         let contour = |time: f32| {
             if time < self.attack {

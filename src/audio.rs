@@ -1,26 +1,49 @@
 use crate::engine::{ArrangementBar, Engine, Playback, MAX_BARS};
+use crate::midi::{self, Timed};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     FromSample, Sample as _, SizedSample,
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    mpsc::Receiver,
-    Arc,
+    mpsc::{self, Receiver, SyncSender},
+    Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
-#[derive(Default)]
 pub struct Monitor {
     pub step: AtomicUsize,
     pub scenes: AtomicUsize,
     pub failed: AtomicBool,
     pub clip_steps: AtomicUsize,
-    pub chord: AtomicU64,
+    pub chord: [AtomicU64; 2],
     pub jam_count: AtomicUsize,
     pub jam_finished: AtomicU64,
     jam: [AtomicU32; MAX_BARS],
     pub peak: [[AtomicU32; 2]; 5],
     pub rms: [[AtomicU32; 2]; 5],
+    pub midi_tx: SyncSender<Timed>,
+    midi_rx: Mutex<Option<Receiver<Timed>>>,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        let (midi_tx, midi_rx) = mpsc::sync_channel(1024);
+        Self {
+            step: 0.into(),
+            scenes: 0.into(),
+            failed: false.into(),
+            clip_steps: 0.into(),
+            chord: Default::default(),
+            jam_count: 0.into(),
+            jam_finished: 0.into(),
+            jam: Default::default(),
+            peak: Default::default(),
+            rms: Default::default(),
+            midi_tx,
+            midi_rx: Mutex::new(Some(midi_rx)),
+        }
+    }
 }
 
 impl Monitor {
@@ -70,11 +93,22 @@ fn stream<T: SizedSample + FromSample<f32>>(
     let mut count = 0;
     let mut smooth_rms = [[0_f32; 2]; 5];
     let mut peak_hold = [[0_f32; 2]; 5];
+    let midi_rx = monitor.midi_rx.lock().ok().and_then(|mut slot| slot.take());
+    let mut keys = midi::Keys::default();
+    let mut generation = 0;
+    let mut pending = None::<Timed>;
+    let mut count_in = None;
     device.build_output_stream(
         config,
         move |buffer: &mut [T], _| {
             // A bounded queue lets the audio callback consume snapshots without waiting.
-            while let Ok(update) = rx.try_recv() {
+            while let Ok(mut update) = rx.try_recv() {
+                if update.midi_generation != generation {
+                    generation = update.midi_generation;
+                    keys = midi::Keys::default();
+                }
+                count_in = update.count_in;
+                engine.merge_midi_state(&mut update);
                 let previous = recording;
                 recording = (update.recording && update.playing && !update.arrangement)
                     .then_some(update.restart);
@@ -92,8 +126,64 @@ fn stream<T: SizedSample + FromSample<f32>>(
             let mut peaks = [[0_f32; 2]; 5];
             let mut sums = [[0_f32; 2]; 5];
             let count_frames = buffer.len() / channels;
-            for frame in buffer.chunks_exact_mut(channels) {
-                let [left, right] = engine.frame();
+            // Render against the prior buffer interval so multiple events arriving
+            // between callbacks keep their original spacing.
+            let span = Duration::from_secs_f64(count_frames as f64 / f64::from(config_rate));
+            let now = Instant::now();
+            let start = now.checked_sub(span).unwrap_or(now);
+            let mut due = 0;
+            for (index, frame) in buffer.chunks_exact_mut(channels).enumerate() {
+                if let Some(receiver) = &midi_rx {
+                    for _ in 0..8 {
+                        if pending.is_some() {
+                            break;
+                        }
+                        let Ok(next) = receiver.try_recv() else {
+                            break;
+                        };
+                        if next.generation == generation {
+                            pending = Some(next);
+                        }
+                    }
+                    if pending.is_some_and(|event| event.generation != generation) {
+                        pending = None;
+                    }
+                    if let Some(item) = pending {
+                        due = (item.at.saturating_duration_since(start).as_secs_f64()
+                            * f64::from(config_rate)) as usize;
+                    }
+                    // Apply adjacent late events on separate frames so a fast tap
+                    // still reaches the voice instead of collapsing into a snapshot.
+                    if index >= due {
+                        if let Some(item) = pending.take() {
+                            engine.apply_midi(&mut keys, item.event);
+                        }
+                    }
+                }
+                let [mut left, mut right] = engine.frame();
+                if let Some((at, bpm)) = count_in {
+                    let elapsed = start
+                        .checked_add(Duration::from_secs_f64(
+                            index as f64 / f64::from(config_rate),
+                        ))
+                        .and_then(|now| now.checked_duration_since(at));
+                    if let Some(elapsed) = elapsed {
+                        let beat = elapsed.as_secs_f32() * f32::from(bpm) / 60.;
+                        if beat >= 4. {
+                            count_in = None;
+                        } else {
+                            let age = beat.fract() * 60. / f32::from(bpm);
+                            if age < 0.028 {
+                                let frequency = if beat < 1. { 1750. } else { 1260. };
+                                let click = (age * frequency * std::f32::consts::TAU).sin()
+                                    * (1. - age / 0.028)
+                                    * 0.16;
+                                left = (left + click).clamp(-1., 1.);
+                                right = (right + click).clamp(-1., 1.);
+                            }
+                        }
+                    }
+                }
                 for (t, meter) in engine.meters.iter().enumerate() {
                     for ch in 0..2 {
                         peaks[t][ch] = peaks[t][ch].max(meter[ch].abs());
@@ -142,7 +232,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
             );
             monitor.scenes.store(engine.scene_mask(), Ordering::Relaxed);
             monitor.step.store(engine.position, Ordering::Relaxed);
-            monitor.chord.store(engine.held_chord(), Ordering::Relaxed);
+            let chord = engine.held_chord();
+            monitor.chord[0].store(chord as u64, Ordering::Relaxed);
+            monitor.chord[1].store((chord >> 64) as u64, Ordering::Relaxed);
         },
         move |_| errors.failed.store(true, Ordering::Relaxed),
         None,

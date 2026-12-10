@@ -1,16 +1,76 @@
 use midir::{MidiInput, MidiInputConnection, MidiInputPort};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, TryRecvError, TrySendError},
+    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     Arc,
 };
+use std::time::Instant;
 
+#[derive(Clone, Copy)]
 pub enum Event {
     Note(usize, usize, u8),
     Bend(i16),
     Mod(u8),
     Clear(usize),
     ResetWheels,
+}
+
+#[derive(Clone, Copy)]
+pub struct Timed {
+    pub generation: u64,
+    pub at: Instant,
+    pub event: Event,
+}
+
+pub struct Keys {
+    channels: [[u8; 128]; 16],
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            channels: [[0; 128]; 16],
+        }
+    }
+}
+
+impl Keys {
+    pub fn apply(
+        &mut self,
+        event: Event,
+        notes: &mut [u8; 128],
+        bend: &mut i16,
+        modulation: &mut u8,
+    ) {
+        match event {
+            Event::Note(channel, note, velocity) => {
+                self.channels[channel][note] = velocity;
+                notes[note] = self
+                    .channels
+                    .iter()
+                    .map(|keys| keys[note])
+                    .max()
+                    .unwrap_or(0);
+            }
+            Event::Clear(channel) => {
+                self.channels[channel] = [0; 128];
+                for (note, velocity) in notes.iter_mut().enumerate() {
+                    *velocity = self
+                        .channels
+                        .iter()
+                        .map(|keys| keys[note])
+                        .max()
+                        .unwrap_or(0);
+                }
+            }
+            Event::Bend(value) => *bend = value,
+            Event::Mod(value) => *modulation = value,
+            Event::ResetWheels => {
+                *bend = 0;
+                *modulation = 0;
+            }
+        }
+    }
 }
 
 fn decode(bytes: &[u8]) -> Option<Event> {
@@ -37,8 +97,8 @@ fn decode(bytes: &[u8]) -> Option<Event> {
 
 pub struct Input {
     _connection: MidiInputConnection<()>,
-    receiver: Receiver<Event>,
-    channels: [[u8; 128]; 16],
+    receiver: Receiver<Timed>,
+    keys: Keys,
     overflowed: Arc<AtomicBool>,
 }
 
@@ -53,7 +113,12 @@ impl Input {
         Ok((input, ports))
     }
 
-    pub fn connect(input: MidiInput, port: &MidiInputPort) -> Result<Self, String> {
+    pub fn connect(
+        input: MidiInput,
+        port: &MidiInputPort,
+        generation: u64,
+        audio: SyncSender<Timed>,
+    ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(1024);
         let overflowed = Arc::new(AtomicBool::new(false));
         let callback_overflow = overflowed.clone();
@@ -63,9 +128,18 @@ impl Input {
                 "Performance keyboard",
                 move |_, bytes, _| {
                     if let Some(event) = decode(bytes) {
-                        // Bound the backlog without blocking the device thread. An overflow
-                        // invalidates the note state because a release may have been lost.
-                        if let Err(TrySendError::Full(_)) = sender.try_send(event) {
+                        let timed = Timed {
+                            generation,
+                            at: Instant::now(),
+                            event,
+                        };
+                        // Both consumers are bounded. On a lost event, release the port
+                        // instead of keeping a note whose release might have been dropped.
+                        let monitor_result = sender.try_send(timed);
+                        let audio_result = audio.try_send(timed);
+                        if matches!(monitor_result, Err(TrySendError::Full(_)))
+                            || matches!(audio_result, Err(TrySendError::Full(_)))
+                        {
                             callback_overflow.store(true, Ordering::Release);
                         }
                     }
@@ -76,7 +150,7 @@ impl Input {
         Ok(Self {
             _connection: connection,
             receiver,
-            channels: [[0; 128]; 16],
+            keys: Keys::default(),
             overflowed,
         })
     }
@@ -86,49 +160,24 @@ impl Input {
         notes: &mut [u8; 128],
         bend: &mut i16,
         modulation: &mut u8,
+        mut observe: impl FnMut(Instant, &[u8; 128]),
     ) -> Result<bool, &'static str> {
         if self.overflowed.load(Ordering::Acquire) {
             return Err("MIDI input overflow · reconnect the controller");
         }
         let mut changed = false;
-        let mut notes_changed = false;
         for _ in 0..512 {
             match self.receiver.try_recv() {
-                Ok(Event::Note(channel, note, velocity)) => {
-                    self.channels[channel][note] = velocity;
-                    notes_changed = true;
-                }
-                Ok(Event::Clear(channel)) => {
-                    self.channels[channel] = [0; 128];
-                    notes_changed = true;
-                }
-                Ok(Event::Bend(value)) => {
-                    *bend = value;
-                    changed = true;
-                }
-                Ok(Event::Mod(value)) => {
-                    *modulation = value;
-                    changed = true;
-                }
-                Ok(Event::ResetWheels) => {
-                    *bend = 0;
-                    *modulation = 0;
+                Ok(timed) => {
+                    self.keys.apply(timed.event, notes, bend, modulation);
+                    observe(timed.at, notes);
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err("MIDI connection ended"),
             }
         }
-        if notes_changed {
-            *notes = std::array::from_fn(|note| {
-                self.channels
-                    .iter()
-                    .map(|channel| channel[note])
-                    .max()
-                    .unwrap_or(0)
-            });
-        }
-        Ok(changed || notes_changed)
+        Ok(changed)
     }
 }
 
