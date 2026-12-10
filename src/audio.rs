@@ -35,6 +35,9 @@ pub fn start(rx: Receiver<Playback>, monitor: Arc<Monitor>) -> Result<cpal::Stre
         .ok_or("No output device")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let config = supported.config();
+    if config.channels == 0 || config.sample_rate.0 == 0 {
+        return Err("Invalid audio output configuration".into());
+    }
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => stream::<f32>(&device, &config, rx, monitor),
         cpal::SampleFormat::F64 => stream::<f64>(&device, &config, rx, monitor),
@@ -150,6 +153,7 @@ pub struct Capture {
     _stream: cpal::Stream,
     frames: Arc<std::sync::Mutex<Vec<[i16; 2]>>>,
     rate: u32,
+    captured: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
 }
 
@@ -168,22 +172,43 @@ impl Capture {
             rate as usize * 16,
         )));
         let failed = Arc::new(AtomicBool::new(false));
+        let captured = Arc::new(AtomicUsize::new(0));
         let build = |kind| match kind {
-            cpal::SampleFormat::F32 => {
-                capture_stream::<f32>(&input, &config, frames.clone(), failed.clone())
-            }
-            cpal::SampleFormat::F64 => {
-                capture_stream::<f64>(&input, &config, frames.clone(), failed.clone())
-            }
-            cpal::SampleFormat::I16 => {
-                capture_stream::<i16>(&input, &config, frames.clone(), failed.clone())
-            }
-            cpal::SampleFormat::I32 => {
-                capture_stream::<i32>(&input, &config, frames.clone(), failed.clone())
-            }
-            cpal::SampleFormat::U16 => {
-                capture_stream::<u16>(&input, &config, frames.clone(), failed.clone())
-            }
+            cpal::SampleFormat::F32 => capture_stream::<f32>(
+                &input,
+                &config,
+                frames.clone(),
+                failed.clone(),
+                captured.clone(),
+            ),
+            cpal::SampleFormat::F64 => capture_stream::<f64>(
+                &input,
+                &config,
+                frames.clone(),
+                failed.clone(),
+                captured.clone(),
+            ),
+            cpal::SampleFormat::I16 => capture_stream::<i16>(
+                &input,
+                &config,
+                frames.clone(),
+                failed.clone(),
+                captured.clone(),
+            ),
+            cpal::SampleFormat::I32 => capture_stream::<i32>(
+                &input,
+                &config,
+                frames.clone(),
+                failed.clone(),
+                captured.clone(),
+            ),
+            cpal::SampleFormat::U16 => capture_stream::<u16>(
+                &input,
+                &config,
+                frames.clone(),
+                failed.clone(),
+                captured.clone(),
+            ),
             _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
         };
         let stream = build(supported.sample_format()).map_err(|e| e.to_string())?;
@@ -192,13 +217,13 @@ impl Capture {
             _stream: stream,
             frames,
             rate,
+            captured,
             failed,
         })
     }
-    pub fn elapsed(&self) -> f32 {
-        self.frames
-            .try_lock()
-            .map_or(0., |frames| frames.len() as f32 / self.rate as f32)
+    pub fn complete(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+            || self.captured.load(Ordering::Relaxed) >= self.rate as usize * 16
     }
     pub fn finish(self) -> Result<crate::samples::Sample, String> {
         drop(self._stream);
@@ -225,6 +250,7 @@ fn capture_stream<T: SizedSample>(
     config: &cpal::StreamConfig,
     frames: Arc<std::sync::Mutex<Vec<[i16; 2]>>>,
     failed: Arc<AtomicBool>,
+    captured: Arc<AtomicUsize>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     i16: FromSample<T>,
@@ -242,6 +268,8 @@ where
                         i16::from_sample(frame.get(1).copied().unwrap_or(frame[0])),
                     ]
                 }));
+                // UI completion polling never takes the recording buffer's lock.
+                captured.store(frames.len(), Ordering::Relaxed);
             }
         },
         move |_| failed.store(true, Ordering::Relaxed),

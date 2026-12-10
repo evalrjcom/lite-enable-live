@@ -214,6 +214,8 @@ impl Studio {
                 .iter()
                 .flatten()
                 .any(|&v| v > 100 && v != 255)
+            // The editor only allows lengths from one step through one bar.
+            || studio.length.iter().flatten().any(|&v| !(1..=STEPS as u8).contains(&v))
             || studio.offset.iter().flatten().any(|&v| v as usize >= STEPS)
         {
             return Err(samples::invalid());
@@ -221,11 +223,18 @@ impl Studio {
         Ok(studio)
     }
 
-    pub fn gain(&self, bar: usize, fraction: f32, channel: usize, fallback: u8) -> f32 {
+    pub fn gain(
+        &self,
+        bar: usize,
+        fraction: f32,
+        channel: usize,
+        fallback: u8,
+        bars: usize,
+    ) -> f32 {
         let before = (0..=bar)
             .rev()
             .find(|&b| self.automation[b][channel] != 255);
-        let after = (bar + 1..MAX_BARS).find(|&b| self.automation[b][channel] != 255);
+        let after = (bar + 1..bars).find(|&b| self.automation[b][channel] != 255);
         let Some(before) = before else {
             return fallback as f32 / 100.;
         };
@@ -274,9 +283,14 @@ mod tests {
         let mut v = Studio::default();
         v.automation[1][0] = 75;
         v.automation[3][0] = 25;
-        assert_eq!(v.gain(2, 0., 0, 100), 0.5);
+        assert_eq!(v.gain(2, 0., 0, 100, MAX_BARS), 0.5);
+        assert_eq!(v.gain(2, 0., 0, 100, 3), 0.75);
         let mut encoded = Vec::new();
         v.write(&mut encoded).unwrap();
         assert_eq!(Studio::read(&mut encoded.as_slice()).unwrap(), v);
+        v.length[0][0] = 0;
+        encoded.clear();
+        v.write(&mut encoded).unwrap();
+        assert!(Studio::read(&mut encoded.as_slice()).is_err());
     }
 }

@@ -130,7 +130,7 @@ impl Sample {
         let stride = (self.rate as usize / 4000).max(1);
         let rate = self.rate as f32 / stride as f32;
         let from = (self.rate as usize / 40).min(self.frames.len() / 6);
-        let frames: Vec<f32> = self
+        let mut frames: Vec<f32> = self
             .frames
             .iter()
             .skip(from)
@@ -142,6 +142,11 @@ impl Sample {
         let high = ((rate / 30.) as usize).min(frames.len() / 3);
         if high <= low + 2 {
             return None;
+        }
+        // A DC offset otherwise dominates autocorrelation on quiet or clipped hits.
+        let mean = frames.iter().sum::<f32>() / frames.len() as f32;
+        for sample in &mut frames {
+            *sample -= mean;
         }
         let scores: Vec<f32> = (low..=high)
             .map(|lag| {

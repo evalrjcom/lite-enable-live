@@ -1,5 +1,9 @@
 use midir::{MidiInput, MidiInputConnection, MidiInputPort};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError, TrySendError},
+    Arc,
+};
 
 pub enum Event {
     Note(usize, usize, u8),
@@ -35,6 +39,7 @@ pub struct Input {
     _connection: MidiInputConnection<()>,
     receiver: Receiver<Event>,
     channels: [[u8; 128]; 16],
+    overflowed: Arc<AtomicBool>,
 }
 
 impl Input {
@@ -49,14 +54,20 @@ impl Input {
     }
 
     pub fn connect(input: MidiInput, port: &MidiInputPort) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(1024);
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let callback_overflow = overflowed.clone();
         let connection = input
             .connect(
                 port,
                 "Performance keyboard",
                 move |_, bytes, _| {
                     if let Some(event) = decode(bytes) {
-                        let _ = sender.send(event);
+                        // Bound the backlog without blocking the device thread. An overflow
+                        // invalidates the note state because a release may have been lost.
+                        if let Err(TrySendError::Full(_)) = sender.try_send(event) {
+                            callback_overflow.store(true, Ordering::Release);
+                        }
                     }
                 },
                 (),
@@ -66,10 +77,19 @@ impl Input {
             _connection: connection,
             receiver,
             channels: [[0; 128]; 16],
+            overflowed,
         })
     }
 
-    pub fn read(&mut self, notes: &mut [u8; 128], bend: &mut i16, modulation: &mut u8) -> bool {
+    pub fn read(
+        &mut self,
+        notes: &mut [u8; 128],
+        bend: &mut i16,
+        modulation: &mut u8,
+    ) -> Result<bool, &'static str> {
+        if self.overflowed.load(Ordering::Acquire) {
+            return Err("MIDI input overflow · reconnect the controller");
+        }
         let mut changed = false;
         let mut notes_changed = false;
         for _ in 0..512 {
@@ -95,7 +115,8 @@ impl Input {
                     *modulation = 0;
                     changed = true;
                 }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err("MIDI connection ended"),
             }
         }
         if notes_changed {
@@ -107,7 +128,7 @@ impl Input {
                     .unwrap_or(0)
             });
         }
-        changed || notes_changed
+        Ok(changed || notes_changed)
     }
 }
 

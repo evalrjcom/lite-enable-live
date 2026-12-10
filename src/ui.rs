@@ -126,6 +126,13 @@ impl Ui {
             modulation: self.playback.modulation,
             ..Playback::new(song)
         };
+        // Project replacement clears local input and edit buffers but keeps the attached MIDI input.
+        self.typing = 0;
+        self.mouse_note = None;
+        self.keyboard_drag = false;
+        self.wheel_drag = None;
+        self.clipboard = None;
+        self.arrangement_copy = None;
         self.track = 0;
         self.scene = 0;
         self.clip_page = 0;
@@ -175,8 +182,8 @@ impl Ui {
             song.bars = count;
             song.studio.offset = [[0; 4]; MAX_BARS];
             song.studio.length = [[STEPS as u8; 4]; MAX_BARS];
-            for bar in 0..count {
-                song.order[bar] = self.monitor.jam_bar(bar);
+            for (bar, item) in song.order.iter_mut().take(count).enumerate() {
+                *item = self.monitor.jam_bar(bar);
             }
             self.timeline_page = 0;
             self.status = format!("Captured {count} bar(s) · Play song to hear the take · Undo restores the previous arrangement");
@@ -533,7 +540,7 @@ impl Ui {
     }
     fn studio_click(&mut self, x: i32, y: i32, right: bool) {
         if self.view == 2 {
-            if (630..669).contains(&y) && (28..1038).contains(&x) {
+            if (630..669).contains(&y) && (28..1038).contains(&x) && (x - 28) % 202 < 194 {
                 let index = ((x - 28) / 202) as usize;
                 let clip = &self.playback.song.clips[self.scene][2];
                 if (clip.audio.is_some() || clip.steps.iter().any(|&v| v != 0))
@@ -583,7 +590,7 @@ impl Ui {
             }
         } else if self.view == 1 && (28..1024).contains(&x) {
             let channel = ((x - 28) / 166) as usize;
-            if (650..736).contains(&y) && x >= 132 {
+            if (650..736).contains(&y) && (132..132 + 16 * 55).contains(&x) {
                 let bar = self.timeline_page * 16 + ((x - 132) / 55) as usize;
                 if bar < self.playback.song.bars {
                     self.checkpoint();
@@ -2847,13 +2854,26 @@ pub fn attach(
                 ..
             } = &mut *ui;
             if let Some(input) = midi_input {
-                if input.read(
+                match input.read(
                     &mut playback.midi_notes,
                     &mut playback.pitch_bend,
                     &mut playback.modulation,
                 ) {
-                    ui.publish();
-                    if ui.keyboard_enabled() {
+                    Ok(true) => {
+                        ui.publish();
+                        if ui.keyboard_enabled() {
+                            midi_frame.redraw();
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        // Release all hardware notes after losing the input stream.
+                        ui.midi_input = None;
+                        ui.playback.midi_notes = [0; 128];
+                        ui.playback.pitch_bend = 0;
+                        ui.playback.modulation = 0;
+                        ui.status = error.into();
+                        ui.publish();
                         midi_frame.redraw();
                     }
                 }
@@ -2866,7 +2886,7 @@ pub fn attach(
             let limit = state
                 .capture
                 .as_ref()
-                .is_some_and(|(capture, _, _)| capture.elapsed() >= 16.);
+                .is_some_and(|(capture, _, _)| capture.complete());
             if limit {
                 state.record_input();
             }
@@ -2892,8 +2912,7 @@ pub fn attach(
             if let Some(rx) = &state.export {
                 match rx.try_recv() {
                     Ok(result) => {
-                        state.status = result
-                            .map_or_else(|e| format!("Export failed: {e}"), |message| message);
+                        state.status = result.unwrap_or_else(|e| format!("Export failed: {e}"));
                         state.export = None;
                         redraw = true;
                     }

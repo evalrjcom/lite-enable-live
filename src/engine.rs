@@ -187,7 +187,14 @@ impl Project {
             .sum()
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut out = io::BufWriter::new(std::fs::File::create(path)?);
+        write_then_replace(path, |file| {
+            let mut out = io::BufWriter::new(file);
+            self.write_project(&mut out)?;
+            out.flush()
+        })
+    }
+
+    fn write_project(&self, mut out: impl Write) -> io::Result<()> {
         out.write_all(b"LITEENABLE")?;
         out.write_all(&self.bpm.to_le_bytes())?;
         out.write_all(&self.preset)?;
@@ -208,8 +215,7 @@ impl Project {
         for drum in &self.drum_samples {
             Sample::encode(drum.as_ref(), &mut out)?;
         }
-        self.studio.write(&mut out)?;
-        out.flush()
+        self.studio.write(&mut out)
     }
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut input = io::BufReader::new(std::fs::File::open(path)?);
@@ -475,13 +481,13 @@ impl Engine {
                     gain: velocity,
                     synth: Synth::new(track, patch, hz, self.rate, 60., velocity),
                     preset: patch,
-                    gate: 60.,
-                    length: 60.,
+                    gate: f32::INFINITY,
+                    length: f32::INFINITY,
                     ..Voice::default()
                 };
             } else if state.key_track != self.current.key_track && !held {
                 *voice = Voice::default();
-            } else if !held && voice.gate == 60. {
+            } else if !held && voice.gate.is_infinite() {
                 voice.gate = voice.age;
                 voice.length =
                     voice.age + Synth::release(self.current.key_track.max(1), voice.preset);
@@ -556,7 +562,7 @@ impl Engine {
                 _ => song.studio.send[channel - 9],
             };
             if self.current.arrangement {
-                song.studio.gain(bar, fraction, channel, initial)
+                song.studio.gain(bar, fraction, channel, initial, song.bars)
             } else {
                 initial as f32 / 100.
             }
@@ -720,17 +726,14 @@ impl Engine {
             tracks[track] = self.track_tails[track];
             self.track_tails[track] = decay_tail(self.track_tails[track], self.declick);
             self.last_tracks[track] = [0.; 2];
-            if !self.current.playing
-                || self.active[track] == EMPTY
-                || song.mute[track]
-                || self.current.solo != 0 && self.current.solo & (1 << track) == 0
-            {
+            if !self.current.playing || self.active[track] == EMPTY {
                 tracks[track] = [0.; 2];
                 continue;
             }
             let (scene, phase) = source(self.active[track]);
             let clip = &song.clips[scene][track];
             if phase >= clip.bars as usize {
+                tracks[track] = [0.; 2];
                 continue;
             }
             let bar = self.position / STEPS;
@@ -777,7 +780,8 @@ impl Engine {
                 }
                 stereo
             };
-            if song.mute[track] {
+            // Muting is a mixer operation: keep sample cursors and envelopes on the transport timeline.
+            if song.mute[track] || self.current.solo != 0 && self.current.solo & (1 << track) == 0 {
                 tracks[track] = [0.; 2];
                 continue;
             }
@@ -797,21 +801,36 @@ impl Engine {
         let key_track = self.current.key_track.max(1);
         let keyboard_audible = !song.mute[key_track]
             && (self.current.solo == 0 || self.current.solo & (1 << key_track) != 0);
-        {
-            for voice in &mut self.keyboard {
-                if voice.age >= voice.length {
-                    continue;
-                }
-                let frame =
-                    voice
-                        .synth
-                        .frame(self.bank, key_track, voice.preset, voice.age, voice.gate);
-                voice.age += 1. / self.rate;
-                if keyboard_audible {
-                    for ch in 0..2 {
-                        tracks[key_track][ch] +=
-                            frame[ch] * voice.gain * 0.58 * song.volume[key_track] as f32 / 100.;
-                    }
+        let (level, pan) = if self.current.playing {
+            (self.automation[key_track], self.automation[key_track + 5])
+        } else {
+            (
+                f32::from(song.volume[key_track]) / 100.,
+                f32::from(song.studio.pan[key_track]) / 100.,
+            )
+        };
+        let group = if song.studio.route[key_track] == 0 {
+            1.
+        } else {
+            f32::from(song.studio.subgroup) / 100.
+        };
+        let gains = [(1. - pan) * 2., pan * 2.].map(|side| side * level * group * 0.58);
+        for voice in &mut self.keyboard {
+            if voice.age >= voice.length {
+                continue;
+            }
+            let frame =
+                voice
+                    .synth
+                    .frame(self.bank, key_track, voice.preset, voice.age, voice.gate);
+            voice.age += 1. / self.rate;
+            // Keep held age finite and precise so even very long notes can release.
+            if voice.gate.is_infinite() {
+                voice.age = voice.age.min(30.);
+            }
+            if keyboard_audible {
+                for ch in 0..2 {
+                    tracks[key_track][ch] += frame[ch] * voice.gain * gains[ch];
                 }
             }
         }
@@ -899,15 +918,52 @@ fn render(
     Ok(())
 }
 
-pub fn export(song: Project, path: &Path) -> Result<(), hound::Error> {
-    let mut wav = hound::WavWriter::create(path, WAV_SPEC)?;
-    render(song, |_, mix, fade| {
-        for sample in mix {
-            wav.write_sample((sample * fade * 32767.).round() as i16)?;
+fn write_then_replace<E: From<io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&std::fs::File) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+    path.file_name().ok_or_else(samples::invalid)?;
+    let (staged, file) = loop {
+        let name = format!(
+            ".lite-enable-live-{}-{}.tmp",
+            std::process::id(),
+            NEXT_SAVE.fetch_add(1, Ordering::Relaxed)
+        );
+        let staged = path.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+        {
+            Ok(file) => break (staged, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
         }
-        Ok(())
-    })?;
-    wav.finalize()
+    };
+    // Stage and sync a complete file before touching the destination. Close it before
+    // renaming so the same order works on Windows as well as Unix.
+    let result = write(&file).and_then(|()| file.sync_all().map_err(E::from));
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&staged, path).map_err(E::from));
+    if result.is_err() {
+        let _ = std::fs::remove_file(staged);
+    }
+    result
+}
+
+pub fn export(song: Project, path: &Path) -> Result<(), hound::Error> {
+    write_then_replace(path, |file| {
+        let mut wav = hound::WavWriter::new(io::BufWriter::new(file), WAV_SPEC)?;
+        render(song, |_, mix, fade| {
+            for sample in mix {
+                wav.write_sample((sample * fade * 32767.).round() as i16)?;
+            }
+            Ok(())
+        })?;
+        wav.finalize()
+    })
 }
 
 pub fn export_stems(song: &Project, folder: &Path) -> Result<(), hound::Error> {
@@ -1084,6 +1140,46 @@ mod tests {
     }
 
     #[test]
+    fn mute_advances_the_audio_cursor() {
+        let mut song = Project::blank();
+        song.clips[0][0].audio = Some(Sample::recorded(8000, vec![[1000; 2]; 8000]));
+        let mut playback = Playback::new(song);
+        playback.playing = true;
+        playback.song.mute[0] = true;
+        let mut engine = Engine::new(8000);
+        engine.update(playback.clone());
+        for _ in 0..512 {
+            assert_eq!(engine.frame(), [0.; 2]);
+        }
+        assert!((engine.audio_position[0] - 512. / 8000.).abs() < 1e-10);
+        playback.song.mute[0] = false;
+        engine.update(playback);
+        assert!(engine.frame()[0] > 0.);
+    }
+
+    #[test]
+    fn save_replaces_valid_project_and_cleans_failed_install() {
+        let temp = Temp::new();
+        let path = temp.0.join("song.lite-enable-live");
+        let mut song = Project::blank();
+        song.save(&path).unwrap();
+        song.bpm = 130;
+        song.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap().bpm, 130);
+        let result = write_then_replace(&path, |mut file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(Project::load(&path).unwrap().bpm, 130);
+        let directory = temp.0.join("existing-directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(song.save(&directory).is_err());
+        assert!(directory.is_dir());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
+    }
+
+    #[test]
     fn midi_uses_absolute_pitch_and_expressive_velocity() {
         let mut playback = Playback::new(Project::blank());
         playback.midi_notes[36] = 64;
@@ -1105,7 +1201,7 @@ mod tests {
         playback.keys = 0;
         expressive.update(playback);
         assert_eq!(expressive.keyboard_mask, 1_u128 << 36);
-        assert_eq!(expressive.keyboard[36].gate, 60.);
+        assert!(expressive.keyboard[36].gate.is_infinite());
     }
 
     #[test]
