@@ -131,33 +131,32 @@ fn stream<T: SizedSample + FromSample<f32>>(
             let span = Duration::from_secs_f64(count_frames as f64 / f64::from(config_rate));
             let now = Instant::now();
             let start = now.checked_sub(span).unwrap_or(now);
-            let mut due = 0;
             for (index, frame) in buffer.chunks_exact_mut(channels).enumerate() {
                 if let Some(receiver) = &midi_rx {
                     for _ in 0..8 {
-                        if pending.is_some() {
-                            break;
+                        if pending.is_none() {
+                            pending = receiver.try_recv().ok();
                         }
-                        let Ok(next) = receiver.try_recv() else {
+                        let Some(event) = pending else {
                             break;
                         };
-                        if next.generation == generation {
-                            pending = Some(next);
+                        // A newly connected port can send before its UI snapshot arrives.
+                        let age = generation.wrapping_sub(event.generation) as i64;
+                        if age > 0 {
+                            pending = None;
+                            continue;
                         }
-                    }
-                    if pending.is_some_and(|event| event.generation != generation) {
-                        pending = None;
-                    }
-                    if let Some(item) = pending {
-                        due = (item.at.saturating_duration_since(start).as_secs_f64()
+                        if age < 0 {
+                            break;
+                        }
+                        let due = (event.at.saturating_duration_since(start).as_secs_f64()
                             * f64::from(config_rate)) as usize;
-                    }
-                    // Apply adjacent late events on separate frames so a fast tap
-                    // still reaches the voice instead of collapsing into a snapshot.
-                    if index >= due {
-                        if let Some(item) = pending.take() {
-                            engine.apply_midi(&mut keys, item.event);
+                        if index >= due {
+                            engine.apply_midi(&mut keys, event.event);
+                            pending = None;
                         }
+                        // One event per frame preserves short late-arriving taps.
+                        break;
                     }
                 }
                 let [mut left, mut right] = engine.frame();
