@@ -38,6 +38,12 @@ const NAMES: [&str; SCENES] = ["Intro", "Groove", "Lift", "Outro"];
 
 const KEY_INSTRUMENT: (i32, i32) = (153, 112);
 const KEY_PRESET: (i32, i32) = (275, 154);
+const VIEW_TABS: [(&str, i32, i32, usize); 4] = [
+    ("Session", 28, 125, 0),
+    ("Mixer", 157, 109, 1),
+    ("Keyboard", 270, 118, 2),
+    ("Drum tuning", 392, 125, 3),
+];
 const KEY_MENU_ROW: i32 = 22;
 
 #[derive(Clone, Copy)]
@@ -80,6 +86,8 @@ struct Ui {
     midi_take: Option<Take>,
     midi_snap: bool,
     work: Option<mpsc::Receiver<Result<FileResult, String>>>,
+    project_revision: u64,
+    work_revision: u64,
     track: usize,
     scene: usize,
     status: String,
@@ -109,6 +117,7 @@ impl Ui {
         );
     }
     fn checkpoint(&mut self) {
+        self.project_revision = self.project_revision.wrapping_add(1);
         if self.undo.len() == 64 {
             self.undo.remove(0);
         }
@@ -116,6 +125,7 @@ impl Ui {
     }
     fn undo(&mut self) {
         if let Some(song) = self.undo.pop() {
+            self.project_revision = self.project_revision.wrapping_add(1);
             self.playback.song = song;
             self.note = None;
             self.clip_page = 0;
@@ -336,6 +346,7 @@ impl Ui {
             return;
         }
         let (send, recv) = mpsc::channel();
+        self.work_revision = self.project_revision;
         self.work = Some(recv);
         self.status = status.into();
         std::thread::spawn(move || {
@@ -366,6 +377,20 @@ impl Ui {
             Err(mpsc::TryRecvError::Disconnected) => Err("File worker ended unexpectedly".into()),
         };
         self.work = None;
+        // An open or import started before an edit must never overwrite that edit.
+        let changed = self.work_revision != self.project_revision;
+        let recording = self.jam.is_some() || self.capture.is_some() || self.midi_take.is_some();
+        match &result {
+            Ok(FileResult::Opened(..)) if changed || recording => {
+                self.status = "Open skipped because the session changed · try again".into();
+                return true;
+            }
+            Ok(FileResult::Imported(..)) if changed => {
+                self.status = "Import skipped because the project changed · try again".into();
+                return true;
+            }
+            _ => {}
+        }
         match result {
             Ok(FileResult::Opened(song, name)) => {
                 self.replace(*song);
@@ -455,6 +480,18 @@ impl Ui {
                 return;
             }
             sources.push((sample, clip.warp, target));
+        }
+        let destination = &song.clips[scene][track];
+        // A comp can target an occupied slot, so confirm replacement before rendering.
+        if (destination.audio.is_some() || destination.steps.iter().any(|&step| step != 0))
+            && dialog::choice2_default(
+                "Replace the selected clip with the compiled take?",
+                "Cancel",
+                "Replace",
+                "",
+            ) != Some(1)
+        {
+            return;
         }
         self.start_file_work("Comping audio…", move || {
             let takes = sources
@@ -849,6 +886,11 @@ impl Ui {
         }
     }
     fn drop_wav(&mut self, x: i32, y: i32, text: &str) {
+        // Other views reuse these coordinates for unrelated controls.
+        if self.view != 0 || self.capture.is_some() || self.midi_take.is_some() {
+            self.status = "Use Session to import WAVs after finishing the take".into();
+            return;
+        }
         let target = if (176..1032).contains(&x) && (156..332).contains(&y) && (x - 176) % 216 < 208
         {
             ImportTarget::Clip(((y - 156) / 44) as usize, ((x - 176) / 216) as usize)
@@ -1188,25 +1230,25 @@ impl Ui {
             self.toggle_track_mix(((y - 649) / 24) as usize, x >= 116);
             return;
         }
-        if (66..97).contains(&y) && (535..1035).contains(&x) {
-            let target = match x {
-                535..=647 => 1,
-                648..=759 => 2,
-                760..=872 => 3,
-                _ => 4,
-            };
-            if target == 4 {
-                self.record_input();
-            } else {
-                self.view = if self.view == target { 0 } else { target };
+        if !right && (66..97).contains(&y) {
+            // The same tab geometry drives painting and mouse hit testing.
+            if let Some((_, _, _, view)) = VIEW_TABS
+                .into_iter()
+                .find(|&(_, left, width, _)| (left..left + width).contains(&x))
+            {
+                self.view = view;
                 if !self.keyboard_enabled() {
                     self.typing = 0;
                     self.mouse_note = None;
                     self.keyboard_drag = false;
                     self.sync_keys();
                 }
+                return;
             }
-            return;
+            if (873..1036).contains(&x) {
+                self.record_input();
+                return;
+            }
         }
         if self.view != 0 && y >= 99 {
             self.studio_click(x, y, right);
@@ -2108,8 +2150,7 @@ impl Ui {
                 Align::Left,
             );
         }
-        rect(0, 755, 1060, 40, PANEL);
-        text(&self.status, 28, 755, 1004, 40, 13, INK, false, Align::Left);
+        self.paint_status();
     }
     fn paint(&self) {
         self.paint_main();
@@ -2175,32 +2216,28 @@ impl Ui {
             button(label, x, 24, w, 32, TILE, INK);
         }
 
-        for (label, x, w, tab) in [
-            ("Mixer", 535, 112, 1),
-            ("Keyboard", 648, 111, 2),
-            ("Drum tuning", 760, 112, 3),
-            ("Record audio", 873, 163, 4),
-        ] {
-            let name = if tab == 4 && self.capture.is_some() {
-                "Stop take"
-            } else {
-                label
-            };
+        rect(0, 62, 1060, 39, PANEL);
+        for (label, x, w, tab) in VIEW_TABS {
+            let selected = self.view == tab;
             button(
-                name,
-                x,
-                66,
-                w,
-                31,
-                if self.view == tab { MINT } else { TILE },
-                if self.view == tab { BG } else { INK },
+                label, x, 66, w, 31, TILE,
+                if selected { MINT } else { INK },
             );
+            if selected {
+                rect(x + 8, 94, w - 16, 2, MINT);
+            }
         }
+        let recording = self.capture.is_some();
+        button(
+            if recording { "■  Stop take" } else { "●  Record audio" },
+            873, 66, 163, 31,
+            if recording { 0xffa984 } else { TILE },
+            if recording { BG } else { INK },
+        );
         if self.view != 0 {
             self.paint_studio();
             return;
         }
-        text("Clip launcher", 28, 72, 230, 32, 22, INK, true, Align::Left);
         let chord = self.launcher_chord().unwrap_or("—".into());
         let source = if running {
             "Playing chord"
@@ -2209,9 +2246,9 @@ impl Ui {
         };
         text(
             &format!("{source}  {chord}"),
-            244,
+            537,
             66,
-            283,
+            320,
             31,
             15,
             MINT,
@@ -2743,6 +2780,10 @@ impl Ui {
                 );
             }
         }
+        self.paint_status();
+    }
+
+    fn paint_status(&self) {
         rect(0, 755, 1060, 40, PANEL);
         let status = if self.monitor.failed.load(Ordering::Relaxed) {
             "Audio output stopped · reopen the app to reconnect"
@@ -2950,6 +2991,8 @@ pub fn attach(
         midi_take: None,
         midi_snap: true,
         work: None,
+        project_revision: 0,
+        work_revision: 0,
         tx,
         monitor,
         audio_status: audio_status.clone(),
