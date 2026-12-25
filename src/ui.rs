@@ -4,8 +4,8 @@ use crate::{audio::Capture, studio};
 use crate::{
     audio::Monitor,
     engine::{
-        self, Clip, Playback, Project, BANKS, CLIP_BARS, CLIP_STEPS, DRUMS, EMPTY, MAX_BARS, NOTES,
-        SCENES, STEPS, TRACKS,
+        self, Clip, Playback, Project, BANKS, CLIP_BARS, DRUMS, EMPTY, MAX_BARS, NOTES, SCENES,
+        STEPS, TRACKS,
     },
     samples::{Sample, SAMPLE_BUDGET},
 };
@@ -67,6 +67,40 @@ impl KeyboardChoice {
     }
 }
 
+struct RollDrag {
+    source: (usize, usize),
+    anchor: (i32, i32),
+    resize: bool,
+    revision: u64,
+    preview: Option<(Clip, (usize, usize))>,
+}
+
+#[derive(Clone, Copy)]
+enum MixerControl {
+    Fader,
+    Level,
+    Pan,
+    Send,
+    Return,
+}
+
+struct MixerDrag {
+    channel: usize,
+    control: MixerControl,
+    changed: bool,
+}
+
+const ROLL_X: i32 = 144;
+const ROLL_Y: i32 = 400;
+const STEP_WIDTH: i32 = 44;
+const LANE_HEIGHT: i32 = 20;
+const FADER_TOP: i32 = 198;
+const FADER_BOTTOM: i32 = 315;
+
+fn fader_value(y: i32) -> u8 {
+    ((FADER_BOTTOM - y.clamp(FADER_TOP, FADER_BOTTOM)) * 100 / (FADER_BOTTOM - FADER_TOP)) as u8
+}
+
 struct Ui {
     playback: Playback,
     view: usize,
@@ -77,7 +111,7 @@ struct Ui {
     keyboard_drag: bool,
     wheel_drag: Option<bool>,
     midi_input: Option<midi::Input>,
-    capture: Option<(Capture, usize, usize)>,
+    capture: Option<(Capture, usize, usize, Clip)>,
     tuning_pad: usize,
     automation_channel: usize,
     arrangement_copy: Option<(u8, u8, u8)>,
@@ -96,6 +130,8 @@ struct Ui {
     clip_page: usize,
     timeline_page: usize,
     note: Option<(usize, usize)>,
+    roll_drag: Option<RollDrag>,
+    mixer_drag: Option<MixerDrag>,
     drop_point: Option<(i32, i32)>,
     jam: Option<u64>,
     audio_ready: bool,
@@ -124,6 +160,8 @@ impl Ui {
         self.undo.push(self.playback.song.clone());
     }
     fn undo(&mut self) {
+        self.roll_drag = None;
+        self.mixer_drag = None;
         if let Some(song) = self.undo.pop() {
             self.project_revision = self.project_revision.wrapping_add(1);
             self.playback.song = song;
@@ -148,6 +186,8 @@ impl Ui {
         self.mouse_note = None;
         self.keyboard_drag = false;
         self.wheel_drag = None;
+        self.roll_drag = None;
+        self.mixer_drag = None;
         self.clipboard = None;
         self.arrangement_copy = None;
         self.track = 0;
@@ -211,6 +251,10 @@ impl Ui {
         true
     }
     fn toggle_play(&mut self, arrangement: bool) {
+        if !self.audio_ready || self.monitor.failed.load(Ordering::Relaxed) {
+            self.status = "Audio output unavailable · WAV export remains available".into();
+            return;
+        }
         if self.jam.is_some() {
             self.stop();
             return;
@@ -219,6 +263,16 @@ impl Ui {
         self.playback.arrangement = arrangement;
     }
     fn launch(&mut self, scene: usize, track: Option<usize>) {
+        if !self.audio_ready || self.monitor.failed.load(Ordering::Relaxed) {
+            self.scene = scene;
+            if let Some(track) = track {
+                self.track = track;
+            }
+            self.clip_page = 0;
+            self.note = None;
+            self.status = "Audio output unavailable · WAV export remains available".into();
+            return;
+        }
         if self.jam.is_some() && !self.playback.recording {
             return;
         }
@@ -516,14 +570,30 @@ impl Ui {
                 return;
             }
             let (scene, track) = (take.scene, take.track);
+            let unchanged = take.matches_destination(&self.playback.song.clips[scene][track]);
             let clip = take.finish(now);
+            // Preserve both the edited destination and the finished take on a conflict.
+            if !unchanged {
+                self.clipboard = Some(clip);
+                self.status = "MIDI destination changed · take copied, use Paste in Session".into();
+                self.publish();
+                return;
+            }
             self.checkpoint();
             self.playback.song.clips[scene][track] = clip;
+            if (self.scene, self.track) == (scene, track) {
+                self.note = None;
+                self.clip_page = 0;
+            }
             self.status = "MIDI take added to scene".into();
             self.publish();
             return;
         }
-        if !self.audio_ready || self.monitor.failed.load(Ordering::Relaxed) || self.work.is_some() {
+        if !self.audio_ready
+            || self.monitor.failed.load(Ordering::Relaxed)
+            || self.work.is_some()
+            || self.capture.is_some()
+        {
             self.status = "MIDI capture needs an idle project and audio output".into();
             return;
         }
@@ -563,22 +633,34 @@ impl Ui {
         }
     }
     fn record_input(&mut self) {
-        if let Some((capture, scene, track)) = self.capture.take() {
+        if let Some((capture, scene, track, original)) = self.capture.take() {
+            let interrupted = capture.interrupted();
             match capture.finish() {
                 Ok(sample) => {
-                    self.place_take(sample, scene, track);
+                    if original != self.playback.song.clips[scene][track] {
+                        self.copy_audio_take(sample);
+                        self.status =
+                            "Audio destination changed · take copied, use Paste in Session".into();
+                    } else if self.place_take(sample.clone(), scene, track) {
+                        if interrupted {
+                            self.status = "Input disconnected · partial audio take saved".into();
+                        }
+                    } else {
+                        self.copy_audio_take(sample);
+                        self.status =
+                            "Sample memory limit · take copied, free space and Paste".into();
+                    }
                 }
                 Err(error) => self.status = format!("Recording failed: {error}"),
             }
             return;
         }
-        if self.work.is_some() {
-            self.status = "Wait for the file operation to finish".into();
+        if self.work.is_some() || self.midi_take.is_some() {
+            self.status = "Finish the file operation or MIDI take first".into();
             return;
         }
-        if self.playback.song.clips[self.scene][self.track]
-            .audio
-            .is_some()
+        let original = self.playback.song.clips[self.scene][self.track].clone();
+        if (original.audio.is_some() || original.steps.iter().any(|&step| step != 0))
             && dialog::choice2_default(
                 "Replace the selected audio clip after recording?",
                 "Cancel",
@@ -590,12 +672,20 @@ impl Ui {
         }
         match Capture::start() {
             Ok(capture) => {
-                self.capture = Some((capture, self.scene, self.track));
+                self.capture = Some((capture, self.scene, self.track, original));
                 self.status =
                     "Recording from the system default input · click Stop take to keep it".into();
             }
             Err(e) => self.status = format!("Input unavailable: {e}"),
         }
+    }
+    fn copy_audio_take(&mut self, sample: Sample) {
+        let bars = (sample.duration() * self.playback.song.bpm as f32 / 240.).ceil() as u8;
+        self.clipboard = Some(Clip {
+            bars: bars.clamp(1, CLIP_BARS as u8),
+            audio: Some(sample),
+            ..Clip::default()
+        });
     }
     fn place_take(&mut self, sample: Sample, scene: usize, track: usize) -> bool {
         let song = &mut self.playback.song;
@@ -825,7 +915,19 @@ impl Ui {
                         ((735 - y) * 100 / 85) as u8
                     };
                 }
+                self.publish();
                 return;
+            }
+            if !right {
+                if let Some((channel, control)) = Self::mixer_control_at(x, y) {
+                    self.mixer_drag = Some(MixerDrag {
+                        channel,
+                        control,
+                        changed: false,
+                    });
+                    self.move_mixer_control(x, y);
+                    return;
+                }
             }
             if (597..630).contains(&y) {
                 if channel < 5 {
@@ -841,14 +943,6 @@ impl Ui {
                 } else {
                     self.timeline_page ^= 1;
                 }
-            } else if (482..503).contains(&y) && channel < 4 {
-                self.checkpoint();
-                self.playback.song.studio.send[channel] =
-                    ((((x - 28) % 166).clamp(10, 146) - 10) * 100 / 136) as u8;
-            } else if (444..478).contains(&y) && channel == 5 {
-                self.checkpoint();
-                self.playback.song.studio.return_level =
-                    ((((x - 28) % 166).clamp(10, 146) - 10) * 100 / 136) as u8;
             } else if (510..546).contains(&y) && channel < 4 {
                 if (x - 28) % 166 >= 80 {
                     self.playback.solo ^= 1 << channel;
@@ -859,19 +953,6 @@ impl Ui {
             } else if (444..478).contains(&y) && channel < 4 {
                 self.checkpoint();
                 self.playback.song.studio.route[channel] ^= 1;
-            } else if (397..434).contains(&y) && channel < 4 {
-                self.checkpoint();
-                self.playback.song.studio.pan[channel] =
-                    ((((x - 28) % 166).clamp(10, 146) - 10) * 100 / 136) as u8;
-            } else if (342..378).contains(&y) {
-                self.checkpoint();
-                let value = ((((x - 28) % 166).clamp(10, 146) - 10) * 100 / 136) as u8;
-                let song = &mut self.playback.song;
-                match channel {
-                    0..=3 => song.volume[channel] = value,
-                    4 => song.studio.master = value,
-                    _ => song.studio.subgroup = value,
-                }
             }
         }
         self.publish();
@@ -910,48 +991,210 @@ impl Ui {
             self.status = "Drop one local WAV file at a time".into();
         }
     }
-    fn edit_note(&mut self, step: usize, lane: usize, select_only: bool) {
+    fn edit_note(&mut self, x: i32, y: i32, right: bool) {
         let clip = &self.playback.song.clips[self.scene][self.track];
         if clip.audio.is_some() {
             return;
         }
-        let present = clip.steps[step] & (1 << lane) != 0;
-        if select_only {
-            self.note = present.then_some((step, lane));
+        let step = self.clip_page * STEPS + ((x - ROLL_X) / STEP_WIDTH) as usize;
+        let lane = self.lane(((y - ROLL_Y) / LANE_HEIGHT) as usize);
+        if step >= usize::from(clip.bars) * STEPS {
             return;
         }
-        if !present && self.track != 0 {
-            if let Some(start) = (0..step)
-                .rev()
-                .find(|&start| clip.steps[start] & (1 << lane) != 0)
-            {
-                if start + usize::from(clip.duration[start][lane]) > step {
-                    self.note = Some((start, lane));
-                    return;
-                }
+        // Hit test sustained notes as well as their attack cells.
+        let hit = if self.track == 0 {
+            (clip.steps[step] & (1 << lane) != 0).then_some(step)
+        } else {
+            (0..=step).rev().find(|&start| {
+                clip.steps[start] & (1 << lane) != 0 && clip.note_end(start, lane) > step
+            })
+        };
+        if let Some(start) = hit {
+            if self.track == 0 && right {
+                self.note = Some((start, lane));
+            } else if right || self.track == 0 {
+                self.checkpoint();
+                self.playback.song.clips[self.scene][self.track].remove_note(start, lane);
+                self.note = None;
+            } else {
+                let end = clip.note_end(start, lane);
+                let page_end = (self.clip_page + 1) * STEPS;
+                let edge = ROLL_X + (end as i32 - (self.clip_page * STEPS) as i32) * STEP_WIDTH;
+                self.note = Some((start, lane));
+                self.roll_drag = Some(RollDrag {
+                    source: (start, lane),
+                    anchor: (x, y),
+                    resize: end <= page_end && x >= edge - 9,
+                    revision: self.project_revision,
+                    preview: None,
+                });
             }
+            return;
+        }
+        if right {
+            self.note = None;
+            return;
         }
         self.checkpoint();
         let clip = &mut self.playback.song.clips[self.scene][self.track];
-        clip.steps[step] ^= 1 << lane;
+        clip.steps[step] |= 1 << lane;
         clip.pitch[step][lane] = 0;
         clip.onset[step][lane] = 0;
-        clip.duration[step][lane] = if present { 0 } else { 2 };
-        clip.velocity[step][lane] = if present { 0 } else { 100 };
-        self.note = (!present).then_some((step, lane));
+        clip.duration[step][lane] = if self.track == 0 {
+            1
+        } else {
+            (usize::from(clip.bars) * STEPS - step).min(2) as u8
+        };
+        clip.velocity[step][lane] = 100;
+        self.note = Some((step, lane));
     }
+
+    fn preview_roll_drag(&mut self, x: i32, y: i32) {
+        let Some(drag) = &mut self.roll_drag else {
+            return;
+        };
+        drag.preview = None;
+        if self.project_revision != drag.revision {
+            return;
+        }
+        let mut clip = self.playback.song.clips[self.scene][self.track].clone();
+        let (step, lane) = drag.source;
+        let dx = (f64::from(x - drag.anchor.0) / f64::from(STEP_WIDTH)).round() as i32;
+        let dy = (f64::from(y - drag.anchor.1) / f64::from(LANE_HEIGHT)).round() as i32;
+        let target = if drag.resize {
+            let length = (clip.note_end(step, lane) as i32 - step as i32 + dx).max(1);
+            if dx == 0 || !clip.resize_note(step, lane, length as usize) {
+                return;
+            }
+            (step, lane)
+        } else {
+            let target = (
+                (step as i32 + dx).clamp(0, i32::from(clip.bars) * STEPS as i32 - 1) as usize,
+                (lane as i32 - dy).clamp(0, 7) as usize,
+            );
+            if !clip.move_note((step, lane), target) {
+                return;
+            }
+            target
+        };
+        drag.preview = Some((clip, target));
+    }
+
+    fn finish_roll_drag(&mut self) {
+        let Some(drag) = self.roll_drag.take() else {
+            return;
+        };
+        if drag.revision == self.project_revision {
+            if let Some((clip, target)) = drag.preview {
+                // Commit one undo operation for the entire gesture.
+                self.checkpoint();
+                self.playback.song.clips[self.scene][self.track] = clip;
+                self.note = Some(target);
+                self.clip_page = target.0 / STEPS;
+                self.publish();
+            }
+        }
+    }
+
+    fn delete_selected_note(&mut self) {
+        let Some((step, lane)) = self.note.take() else {
+            return;
+        };
+        let clip = &self.playback.song.clips[self.scene][self.track];
+        if clip.audio.is_none() && clip.steps[step] & (1 << lane) != 0 {
+            self.checkpoint();
+            self.playback.song.clips[self.scene][self.track].remove_note(step, lane);
+        }
+    }
+
+    fn move_mixer_control(&mut self, x: i32, y: i32) {
+        let Some(drag) = &self.mixer_drag else {
+            return;
+        };
+        let channel = drag.channel;
+        let control = drag.control;
+        let value = if matches!(control, MixerControl::Fader) {
+            fader_value(y)
+        } else {
+            let local = x - (28 + channel as i32 * 166);
+            ((local.clamp(10, 146) - 10) * 100 / 136) as u8
+        };
+        let song = &self.playback.song;
+        let old = match control {
+            MixerControl::Fader | MixerControl::Level => match channel {
+                0..=3 => song.volume[channel],
+                4 => song.studio.master,
+                _ => song.studio.subgroup,
+            },
+            MixerControl::Pan => song.studio.pan[channel],
+            MixerControl::Send => song.studio.send[channel],
+            MixerControl::Return => song.studio.return_level,
+        };
+        if value == old {
+            return;
+        }
+        if !drag.changed {
+            self.checkpoint();
+            if let Some(drag) = &mut self.mixer_drag {
+                drag.changed = true;
+            }
+        }
+        let song = &mut self.playback.song;
+        match control {
+            MixerControl::Fader | MixerControl::Level => match channel {
+                0..=3 => song.volume[channel] = value,
+                4 => song.studio.master = value,
+                _ => song.studio.subgroup = value,
+            },
+            MixerControl::Pan => song.studio.pan[channel] = value,
+            MixerControl::Send => song.studio.send[channel] = value,
+            MixerControl::Return => song.studio.return_level = value,
+        }
+        self.publish();
+    }
+
+    fn mixer_control_at(x: i32, y: i32) -> Option<(usize, MixerControl)> {
+        if !(28..1024).contains(&x) {
+            return None;
+        }
+        let channel = ((x - 28) / 166) as usize;
+        let local = (x - 28) % 166;
+        if !(10..146).contains(&local) {
+            return None;
+        }
+        let control = match y {
+            191..=322 if local >= 100 => MixerControl::Fader,
+            342..=377 => MixerControl::Level,
+            397..=433 if channel < 4 => MixerControl::Pan,
+            444..=477 if channel == 5 => MixerControl::Return,
+            482..=502 if channel < 4 => MixerControl::Send,
+            _ => return None,
+        };
+        Some((channel, control))
+    }
+
     fn note_control(&mut self, duration: bool, x: i32) {
         let Some((step, lane)) = self.note else {
             return;
         };
-        self.checkpoint();
-        let clip = &mut self.playback.song.clips[self.scene][self.track];
+        let mut clip = self.playback.song.clips[self.scene][self.track].clone();
+        if clip.audio.is_some()
+            || step >= usize::from(clip.bars) * STEPS
+            || clip.steps[step] & (1 << lane) == 0
+        {
+            self.note = None;
+            return;
+        }
         if duration {
             let remaining = (clip.bars as usize * STEPS).saturating_sub(step).max(1);
-            clip.duration[step][lane] = (1 + (x - 880) as usize * (remaining - 1) / 151) as u8;
+            if !clip.resize_note(step, lane, 1 + (x - 880) as usize * (remaining - 1) / 151) {
+                return;
+            }
         } else {
             clip.velocity[step][lane] = (1 + (x - 880) * 126 / 151) as u8;
         }
+        self.checkpoint();
+        self.playback.song.clips[self.scene][self.track] = clip;
     }
     fn set_preset(&mut self, preset: usize) {
         if usize::from(self.playback.song.preset[self.track]) != preset {
@@ -1311,9 +1554,7 @@ impl Ui {
             && (400..560).contains(&y)
             && (144..848).contains(&x)
         {
-            let step = self.clip_page * STEPS + ((x - 144) / 44) as usize;
-            let lane = self.lane(((y - 400) / 20) as usize);
-            self.edit_note(step, lane, right);
+            self.edit_note(x, y, right);
         } else if self.track == 0
             && self.playback.song.clips[self.scene][0].audio.is_none()
             && (28..140).contains(&x)
@@ -1832,7 +2073,7 @@ impl Ui {
                 rect(x, 151, 154, 405, PANEL);
                 let color = if channel < 4 { ACCENTS[channel] } else { MINT };
                 text(name, x + 10, 156, 134, 32, 16, color, true, Align::Center);
-                if channel < 5 {
+                {
                     for side in 0..2 {
                         let peak = f32::from_bits(
                             self.monitor.peak[channel][side].load(Ordering::Relaxed),
@@ -1852,38 +2093,34 @@ impl Ui {
                             } else {
                                 MINT
                             };
-                            rect(x + 45 + side as i32 * 24, 312 - segment * 6, 19, 4, fill);
+                            rect(x + 19 + side as i32 * 20, 312 - segment * 6, 19, 4, fill);
                         }
                         rect(
-                            x + 45 + side as i32 * 24,
+                            x + 19 + side as i32 * 20,
                             316 - (scale(rms) * 120.) as i32,
                             19,
                             2,
                             INK,
                         );
                     }
+                    for (mark, level) in [("0", 0), ("-20", 20), ("-40", 40), ("-60", 60)] {
+                        let y = 198 + level * 2;
+                        text(mark, x + 62, y - 7, 30, 14, 9, DIM, false, Align::Left);
+                    }
                     text(
-                        "PEAK / VU",
+                        if channel == 5 {
+                            "GROUP · dB"
+                        } else {
+                            "L / R · dB"
+                        },
                         x + 10,
                         318,
-                        134,
+                        90,
                         20,
                         10,
                         DIM,
                         false,
-                        Align::Center,
-                    );
-                } else {
-                    text(
-                        "Subgroup bus",
-                        x + 10,
-                        234,
-                        134,
-                        45,
-                        13,
-                        DIM,
-                        true,
-                        Align::Center,
+                        Align::Left,
                     );
                 }
                 let value = match channel {
@@ -1891,7 +2128,29 @@ impl Ui {
                     4 => song.studio.master,
                     _ => song.studio.subgroup,
                 };
-                button(&format!("Level   {value}"), x + 10, 342, 136, 36, TILE, INK);
+                // Fader and horizontal level control map to the same stored gain.
+                rect(x + 119, FADER_TOP, 4, FADER_BOTTOM - FADER_TOP, 0x10151d);
+                for tick in 0..=4 {
+                    rect(
+                        x + 110,
+                        FADER_TOP + (FADER_BOTTOM - FADER_TOP) * tick / 4,
+                        4,
+                        1,
+                        DIM,
+                    );
+                }
+                let fader_y = FADER_BOTTOM - i32::from(value) * (FADER_BOTTOM - FADER_TOP) / 100;
+                rounded(x + 103, fader_y - 7, 36, 14, 3, color);
+                rect(x + 107, fader_y, 28, 1, BG);
+                button(
+                    &format!("Level   {value}%"),
+                    x + 10,
+                    342,
+                    136,
+                    36,
+                    TILE,
+                    INK,
+                );
                 rect(x + 11, 374, i32::from(value) * 134 / 100, 3, color);
                 if channel == 5 {
                     button(
@@ -2219,18 +2478,22 @@ impl Ui {
         rect(0, 62, 1060, 39, PANEL);
         for (label, x, w, tab) in VIEW_TABS {
             let selected = self.view == tab;
-            button(
-                label, x, 66, w, 31, TILE,
-                if selected { MINT } else { INK },
-            );
+            button(label, x, 66, w, 31, TILE, if selected { MINT } else { INK });
             if selected {
                 rect(x + 8, 94, w - 16, 2, MINT);
             }
         }
         let recording = self.capture.is_some();
         button(
-            if recording { "■  Stop take" } else { "●  Record audio" },
-            873, 66, 163, 31,
+            if recording {
+                "■  Stop take"
+            } else {
+                "●  Record audio"
+            },
+            873,
+            66,
+            163,
+            31,
             if recording { 0xffa984 } else { TILE },
             if recording { BG } else { INK },
         );
@@ -2333,7 +2596,15 @@ impl Ui {
             }
         }
         let accent = ACCENTS[self.track];
-        let clip = &song.clips[self.scene][self.track];
+        let (clip, selected_note) = self
+            .roll_drag
+            .as_ref()
+            .filter(|drag| drag.revision == self.project_revision)
+            .and_then(|drag| drag.preview.as_ref())
+            .map_or(
+                (&song.clips[self.scene][self.track], self.note),
+                |(clip, target)| (clip, Some(*target)),
+            );
         let notes = if self.track == 0 { DRUMS } else { NOTES };
         for (label, x, w) in [
             ("Load WAV".to_owned(), 306, 73),
@@ -2479,14 +2750,11 @@ impl Ui {
                     if clip.steps[step] & (1 << lane) == 0 {
                         continue;
                     }
-                    let duration = if self.track == 0 {
-                        1
+                    let next = if self.track == 0 {
+                        step + 1
                     } else {
-                        usize::from(clip.duration[step][lane]).max(1)
+                        clip.note_end(step, lane)
                     };
-                    let next = (step + 1..(step + duration).min(CLIP_STEPS))
-                        .find(|&i| clip.steps[i] & (1 << lane) != 0)
-                        .unwrap_or(step + duration);
                     let start = step.max(first);
                     let end = next.min(first + STEPS);
                     if end <= start {
@@ -2499,7 +2767,7 @@ impl Ui {
                     };
                     let x = 144 + (start - first) as i32 * 44 + offset;
                     let y = 400 + self.lane(lane) as i32 * 20;
-                    let selected = self.note == Some((step, lane));
+                    let selected = selected_note == Some((step, lane));
                     let velocity =
                         clip.velocity[step][lane].max(if clip.velocity[step][lane] == 0 {
                             100
@@ -2514,6 +2782,16 @@ impl Ui {
                         h,
                         if selected { INK } else { accent },
                     );
+                    if self.track != 0 && end == next {
+                        let edge = 144 + (end - first) as i32 * 44 - 6;
+                        rect(
+                            edge,
+                            y + 18 - h,
+                            4,
+                            h,
+                            if selected { ACCENTS[self.track] } else { BG },
+                        );
+                    }
                     if start == step {
                         if let Some(note) = clip.pitch[step][lane].checked_sub(1) {
                             let width = ((end - start) as i32 * 44 - offset).clamp(1, 35);
@@ -2588,7 +2866,7 @@ impl Ui {
             TILE,
             INK,
         );
-        if let Some((step, lane)) = self.note {
+        if let Some((step, lane)) = selected_note {
             let velocity = clip.velocity[step][lane];
             let velocity = if velocity == 0 { 100 } else { velocity };
             let duration = clip.duration[step][lane];
@@ -2609,7 +2887,7 @@ impl Ui {
                     format!("{duration} steps")
                 };
                 button(&format!("Length  {value}"), 880, 528, 152, 27, TILE, INK);
-                let remaining = (clip.bars as usize * STEPS - step).max(1);
+                let remaining = (clip.bars as usize * STEPS).saturating_sub(step).max(1);
                 rect(
                     880,
                     552,
@@ -2623,7 +2901,7 @@ impl Ui {
                 if self.track == 0 {
                     "Drop WAV on a pad label"
                 } else {
-                    "Right-click to select a note"
+                    "Drag note or edge · Right-click deletes"
                 },
                 880,
                 503,
@@ -2892,11 +3170,17 @@ struct Canvas {
 }
 impl Canvas {
     fn new(widget: &Frame, height: i32) -> Self {
+        Self::fit(widget.x(), widget.y(), widget.w(), widget.h(), height)
+    }
+    fn fit(x: i32, y: i32, width: i32, height: i32, content_height: i32) -> Self {
+        // Keep the controls and piano keys proportionate on widescreen and portrait displays.
+        let scale = (f64::from(width.max(1)) / 1060.)
+            .min(f64::from(height.max(1)) / f64::from(content_height));
         Self {
-            x: widget.x(),
-            y: widget.y(),
-            sx: f64::from(widget.w().max(1)) / 1060.,
-            sy: f64::from(widget.h().max(1)) / f64::from(height),
+            x: x + ((f64::from(width) - 1060. * scale) / 2.).round() as i32,
+            y: y + ((f64::from(height) - f64::from(content_height) * scale) / 2.).round() as i32,
+            sx: scale,
+            sy: scale,
         }
     }
     fn point(self, x: i32, y: i32) -> (i32, i32) {
@@ -3005,6 +3289,8 @@ pub fn attach(
         clip_page: 0,
         timeline_page: 0,
         note: None,
+        roll_drag: None,
+        mixer_drag: None,
         drop_point: None,
         jam: None,
         audio_ready: audio_status == "Audio ready",
@@ -3016,6 +3302,8 @@ pub fn attach(
     let view = state.clone();
     frame.draw(move |widget| {
         if let Ok(state) = view.try_borrow() {
+            draw::set_draw_color(Color::from_hex(BG));
+            draw::draw_rectf(widget.x(), widget.y(), widget.w(), widget.h());
             CANVAS.set(Canvas::new(widget, state.canvas_height()));
             state.paint();
         }
@@ -3029,7 +3317,9 @@ pub fn attach(
             };
             let (x, y) =
                 Canvas::new(widget, state.canvas_height()).point(app::event_x(), app::event_y());
-            state.click(x, y, app::event_mouse_button() == app::MouseButton::Right);
+            if (0..1060).contains(&x) && (0..state.canvas_height()).contains(&y) {
+                state.click(x, y, app::event_mouse_button() == app::MouseButton::Right);
+            }
             widget.redraw();
             true
         }
@@ -3064,6 +3354,24 @@ pub fn attach(
             let Ok(mut state) = input.try_borrow_mut() else {
                 return false;
             };
+            let (x, y) =
+                Canvas::new(widget, state.canvas_height()).point(app::event_x(), app::event_y());
+            if state.roll_drag.is_some() {
+                state.preview_roll_drag(x, y);
+                if event == Event::Released {
+                    state.finish_roll_drag();
+                }
+                widget.redraw();
+                return true;
+            }
+            if state.mixer_drag.is_some() {
+                state.move_mixer_control(x, y);
+                if event == Event::Released {
+                    state.mixer_drag = None;
+                }
+                widget.redraw();
+                return true;
+            }
             if let Some(pitch) = state.wheel_drag {
                 if event == Event::Released {
                     state.wheel_drag = None;
@@ -3103,6 +3411,8 @@ pub fn attach(
             if let Ok(mut state) = input.try_borrow_mut() {
                 state.preset_menu = None;
                 state.keyboard_menu = None;
+                state.roll_drag = None;
+                state.mixer_drag = None;
                 if state.wheel_drag.take() == Some(true) {
                     state.playback.pitch_bend = 0;
                     state.playback.wheel_revision = state.playback.wheel_revision.wrapping_add(1);
@@ -3178,7 +3488,9 @@ pub fn attach(
                 }
             }
             match key {
+                Key::Escape if state.roll_drag.is_some() => state.roll_drag = None,
                 Key::Escape => state.stop(),
+                Key::Delete if state.view == 0 => state.delete_selected_note(),
                 k if k == Key::from_char(' ') => {
                     let arrangement = state.playback.arrangement;
                     state.toggle_play(arrangement);
@@ -3252,7 +3564,7 @@ pub fn attach(
             let limit = state
                 .capture
                 .as_ref()
-                .is_some_and(|(capture, _, _)| capture.complete());
+                .is_some_and(|(capture, _, _, _)| capture.complete());
             if limit {
                 state.record_input();
             }
@@ -3268,13 +3580,22 @@ pub fn attach(
             {
                 state.record_midi();
             }
+            let output_failed = state.monitor.failed.load(Ordering::Relaxed) && state.audio_ready;
+            if output_failed {
+                state.audio_ready = false;
+                state.stop();
+                if state.midi_take.is_some() {
+                    state.record_midi();
+                }
+                state.publish();
+            }
             let position = state.monitor.step.load(Ordering::Relaxed);
             let mut redraw = finished
                 || state.midi_take.is_some()
                 || state.view == 1
                 || limit
                 || state.playhead != position
-                || state.monitor.failed.load(Ordering::Relaxed);
+                || output_failed;
             state.playhead = position;
             let chord = u128::from(state.monitor.chord[0].load(Ordering::Relaxed))
                 | (u128::from(state.monitor.chord[1].load(Ordering::Relaxed)) << 64);
@@ -3326,5 +3647,37 @@ mod tests {
         assert!(dropped_path("file://example.com/tmp/k.wav").is_none());
         assert!(dropped_path("file:///tmp/a%2.wav").is_none());
         assert!(dropped_path("file:///tmp/b.wav\nfile:///tmp/c.wav").is_none());
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn fitted_canvas_uses_same_scale_for_drawing_and_input() {
+        let wide = Canvas::fit(0, 0, 1920, 795, 795);
+        assert_eq!(wide.bounds(0, 0, 1060, 795), (430, 0, 1060, 795));
+        assert_eq!(wide.point(574, 400), (144, 400));
+        let docked = Canvas::fit(0, 0, 1060, 981, 981);
+        assert_eq!(docked.point(144, 847), (144, 847));
+        let small = Canvas::fit(0, 0, 530, 400, 795);
+        assert_eq!(small.point(small.x + 72, small.y + 200), (144, 400));
+    }
+
+    #[test]
+    fn faders_clamp_and_controls_do_not_cross_channels() {
+        assert_eq!(fader_value(0), 100);
+        assert_eq!(fader_value(900), 0);
+        assert!(matches!(
+            Ui::mixer_control_at(28 + 119, 250),
+            Some((0, MixerControl::Fader))
+        ));
+        assert!(matches!(
+            Ui::mixer_control_at(28 + 5 * 166 + 20, 460),
+            Some((5, MixerControl::Return))
+        ));
+        assert!(Ui::mixer_control_at(28 + 4 * 166 + 20, 460).is_none());
+        assert!(Ui::mixer_control_at(28 + 155, 350).is_none());
     }
 }
