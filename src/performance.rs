@@ -8,6 +8,7 @@ pub struct Take {
     bpm: u16,
     key: u8,
     snap: bool,
+    original: Clip,
     clip: Clip,
     held: [Option<(f64, u8)>; 128],
 }
@@ -29,6 +30,7 @@ impl Take {
             bpm,
             key,
             snap,
+            original: clip.clone(),
             clip,
             held: [None; 128],
         }
@@ -84,6 +86,10 @@ impl Take {
         let end = step + usize::from(self.clip.duration[step][lane]);
         self.clip.bars = self.clip.bars.max(end.div_ceil(STEPS) as u8);
     }
+    pub fn matches_destination(&self, clip: &Clip) -> bool {
+        &self.original == clip
+    }
+
     pub fn finish(mut self, now: Instant) -> Clip {
         self.update(now, &[0; 128]);
         self.clip
@@ -93,6 +99,15 @@ impl Take {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overdub_detects_destination_edits() {
+        let mut clip = Clip::default();
+        let take = Take::new(0, 2, clip.clone(), 120, 0, true, Instant::now());
+        assert!(take.matches_destination(&clip));
+        clip.steps[0] = 1;
+        assert!(!take.matches_destination(&clip));
+    }
+
     #[test]
     fn capture_keeps_velocity_chromatic_pitch_and_unsnapped_offset() {
         let now = Instant::now();

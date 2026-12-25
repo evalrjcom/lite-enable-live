@@ -8,7 +8,7 @@ const MAX_RATE: u32 = 192_000;
 const MAX_FRAMES: usize = MAX_RATE as usize * 16;
 pub const SAMPLE_BUDGET: usize = 8_000_000;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Sample {
     pub name: Arc<str>,
     rate: u32,
