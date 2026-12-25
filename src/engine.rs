@@ -19,7 +19,7 @@ pub fn source(value: u8) -> (usize, usize) {
     (value as usize / CLIP_BARS, value as usize % CLIP_BARS)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Clip {
     pub steps: [u8; CLIP_STEPS],
     pub velocity: [[u8; 8]; CLIP_STEPS],
@@ -43,6 +43,81 @@ impl Default for Clip {
             onset: [[0; 8]; CLIP_STEPS],
             audio: None,
         }
+    }
+}
+
+impl Clip {
+    /// End of the visible gate, bounded by the next attack and clip length.
+    pub fn note_end(&self, step: usize, lane: usize) -> usize {
+        let end = (step + usize::from(self.duration[step][lane]).max(1))
+            .min(usize::from(self.bars) * STEPS);
+        (step + 1..end)
+            .find(|&next| self.steps[next] & (1 << lane) != 0)
+            .unwrap_or(end)
+    }
+
+    pub fn remove_note(&mut self, step: usize, lane: usize) {
+        self.steps[step] &= !(1 << lane);
+        self.velocity[step][lane] = 0;
+        self.duration[step][lane] = 0;
+        self.pitch[step][lane] = 0;
+        self.onset[step][lane] = 0;
+    }
+
+    /// Move one attack without overwriting another, preserving its expressive data.
+    pub fn move_note(&mut self, from: (usize, usize), to: (usize, usize)) -> bool {
+        let (step, lane) = from;
+        let (target, new_lane) = to;
+        let limit = usize::from(self.bars) * STEPS;
+        if self.audio.is_some()
+            || step >= limit
+            || target >= limit
+            || lane >= 8
+            || new_lane >= 8
+            || from == to
+            || self.steps[step] & (1 << lane) == 0
+            || self.steps[target] & (1 << new_lane) != 0
+        {
+            return false;
+        }
+        let velocity = self.velocity[step][lane];
+        let duration = self.duration[step][lane].min((limit - target) as u8);
+        let onset = self.onset[step][lane];
+        // Explicit MIDI pitches move by the same interval as the scale lanes.
+        let pitch = self.pitch[step][lane];
+        let pitch = if pitch == 0 {
+            0
+        } else {
+            let shifted = i16::from(pitch) + i16::from(SCALE[new_lane]) - i16::from(SCALE[lane]);
+            if !(1..=128).contains(&shifted) {
+                return false;
+            }
+            shifted as u8
+        };
+        self.remove_note(step, lane);
+        self.steps[target] |= 1 << new_lane;
+        self.velocity[target][new_lane] = velocity;
+        self.duration[target][new_lane] = duration;
+        self.pitch[target][new_lane] = pitch;
+        self.onset[target][new_lane] = onset;
+        true
+    }
+
+    pub fn resize_note(&mut self, step: usize, lane: usize, length: usize) -> bool {
+        let limit = usize::from(self.bars) * STEPS;
+        if self.audio.is_some() || step >= limit || lane >= 8 || self.steps[step] & (1 << lane) == 0
+        {
+            return false;
+        }
+        let next = (step + 1..limit)
+            .find(|&next| self.steps[next] & (1 << lane) != 0)
+            .unwrap_or(limit);
+        let length = length.clamp(1, next - step) as u8;
+        if self.duration[step][lane] == length {
+            return false;
+        }
+        self.duration[step][lane] = length;
+        true
     }
 }
 
@@ -453,7 +528,7 @@ pub struct Engine {
     smoothed_automation: [f32; 13],
     smooth_controls: bool,
     control_alpha: f32,
-    pub meters: [[f32; 2]; 5],
+    pub meters: [[f32; 2]; 6],
     echo: Vec<[[f32; 2]; 4]>,
     echo_position: usize,
 }
@@ -485,7 +560,7 @@ impl Engine {
             smoothed_automation: [1.; 13],
             smooth_controls: false,
             control_alpha: 1. - (-1. / (0.008 * rate as f32)).exp(),
-            meters: [[0.; 2]; 5],
+            meters: [[0.; 2]; 6],
             echo: vec![[[0.; 2]; 4]; (rate as usize * 3 / 10).max(1)],
             echo_position: 0,
         }
@@ -981,6 +1056,15 @@ impl Engine {
                 }
             }
         }
+        // Group meter shows the dry subgroup output before master gain and echo.
+        let group_meter: [f32; 2] = array::from_fn(|ch| {
+            tracks
+                .iter()
+                .enumerate()
+                .filter(|(track, _)| song.studio.route[*track] != 0)
+                .map(|(_, stereo)| stereo[ch])
+                .sum()
+        });
         // Separate delay histories keep exported stems aligned and summable.
         for (channel, track) in tracks.iter_mut().enumerate() {
             let delayed = &mut self.echo[self.echo_position][channel];
@@ -1018,7 +1102,7 @@ impl Engine {
             *stereo = stereo.map(|sample| sample * self.master_gain);
         }
         let mix = raw.map(|sample| sample * self.master_gain);
-        self.meters = [tracks[0], tracks[1], tracks[2], tracks[3], mix];
+        self.meters = [tracks[0], tracks[1], tracks[2], tracks[3], mix, group_meter];
         (tracks, mix)
     }
 }
@@ -1164,6 +1248,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn piano_roll_move_retains_expression_and_refuses_collisions() {
+        let mut clip = Clip::default();
+        clip.steps[3] = 1;
+        clip.velocity[3][0] = 91;
+        clip.duration[3][0] = 5;
+        clip.onset[3][0] = 39;
+        clip.pitch[3][0] = 61;
+        assert!(clip.move_note((3, 0), (14, 2)));
+        assert_eq!(clip.steps[3], 0);
+        assert_eq!(clip.pitch[3][0], 0);
+        assert_eq!(clip.velocity[14][2], 91);
+        assert_eq!(clip.duration[14][2], 2);
+        assert_eq!(clip.onset[14][2], 39);
+        assert_eq!(clip.pitch[14][2], 64);
+        clip.steps[12] = 1 << 2;
+        assert!(!clip.move_note((14, 2), (12, 2)));
+        assert_eq!(clip.steps[14], 1 << 2);
+        assert!(!clip.move_note((14, 2), (16, 2)));
+    }
+
+    #[test]
+    fn piano_roll_resize_stops_at_next_attack_or_clip_end() {
+        let mut clip = Clip::default();
+        clip.steps[3] = 2;
+        clip.steps[7] = 2;
+        assert!(clip.resize_note(3, 1, 20));
+        assert_eq!(clip.note_end(3, 1), 7);
+        assert_eq!(clip.duration[3][1], 4);
+        assert!(clip.resize_note(7, 1, 64));
+        assert_eq!(clip.duration[7][1], 9);
+        assert!(clip.resize_note(3, 1, 0));
+        assert_eq!(clip.duration[3][1], 1);
+        assert!(!clip.resize_note(4, 1, 2));
     }
 
     #[test]
@@ -1454,6 +1574,7 @@ mod tests {
         }
         for _ in 2000..4000 {
             assert!((engine.frame()[0] - 0.126).abs() < 0.01);
+            assert!(engine.meters[5][0] > 0.);
         }
         assert_eq!(engine.frame(), [0.; 2]);
     }
