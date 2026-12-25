@@ -20,8 +20,8 @@ pub struct Monitor {
     pub jam_count: AtomicUsize,
     pub jam_finished: AtomicU64,
     jam: [AtomicU32; MAX_BARS],
-    pub peak: [[AtomicU32; 2]; 5],
-    pub rms: [[AtomicU32; 2]; 5],
+    pub peak: [[AtomicU32; 2]; 6],
+    pub rms: [[AtomicU32; 2]; 6],
     pub midi_tx: SyncSender<Timed>,
     midi_rx: Mutex<Option<Receiver<Timed>>>,
 }
@@ -79,6 +79,15 @@ pub fn start(rx: Receiver<Playback>, monitor: Arc<Monitor>) -> Result<cpal::Stre
     Ok(stream)
 }
 
+// Negative means the device snapshot has not arrived; positive means a stale port.
+fn midi_generation_age(current: u64, event: u64) -> i64 {
+    current.wrapping_sub(event) as i64
+}
+
+fn midi_deadline(at: Instant, start: Instant, rate: f32) -> usize {
+    (at.saturating_duration_since(start).as_secs_f64() * f64::from(rate)) as usize
+}
+
 fn stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -91,8 +100,8 @@ fn stream<T: SizedSample + FromSample<f32>>(
     let errors = monitor.clone();
     let mut recording = None;
     let mut count = 0;
-    let mut smooth_rms = [[0_f32; 2]; 5];
-    let mut peak_hold = [[0_f32; 2]; 5];
+    let mut smooth_rms = [[0_f32; 2]; 6];
+    let mut peak_hold = [[0_f32; 2]; 6];
     let midi_rx = monitor.midi_rx.lock().ok().and_then(|mut slot| slot.take());
     let mut keys = midi::Keys::default();
     let mut generation = 0;
@@ -102,7 +111,11 @@ fn stream<T: SizedSample + FromSample<f32>>(
         config,
         move |buffer: &mut [T], _| {
             // A bounded queue lets the audio callback consume snapshots without waiting.
-            while let Ok(mut update) = rx.try_recv() {
+            // Bound work per callback even if the UI is continuously dragging controls.
+            for _ in 0..8 {
+                let Ok(mut update) = rx.try_recv() else {
+                    break;
+                };
                 if update.midi_generation != generation {
                     generation = update.midi_generation;
                     keys = midi::Keys::default();
@@ -123,14 +136,16 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 }
                 engine.update(update);
             }
-            let mut peaks = [[0_f32; 2]; 5];
-            let mut sums = [[0_f32; 2]; 5];
+            let mut peaks = [[0_f32; 2]; 6];
+            let mut sums = [[0_f32; 2]; 6];
             let count_frames = buffer.len() / channels;
             // Render against the prior buffer interval so multiple events arriving
             // between callbacks keep their original spacing.
             let span = Duration::from_secs_f64(count_frames as f64 / f64::from(config_rate));
             let now = Instant::now();
             let start = now.checked_sub(span).unwrap_or(now);
+            // Cache the frame deadline for the pending MIDI event within this buffer.
+            let mut deadline = None;
             for (index, frame) in buffer.chunks_exact_mut(channels).enumerate() {
                 if let Some(receiver) = &midi_rx {
                     for _ in 0..8 {
@@ -141,19 +156,21 @@ fn stream<T: SizedSample + FromSample<f32>>(
                             break;
                         };
                         // A newly connected port can send before its UI snapshot arrives.
-                        let age = generation.wrapping_sub(event.generation) as i64;
+                        let age = midi_generation_age(generation, event.generation);
                         if age > 0 {
                             pending = None;
+                            deadline = None;
                             continue;
                         }
                         if age < 0 {
                             break;
                         }
-                        let due = (event.at.saturating_duration_since(start).as_secs_f64()
-                            * f64::from(config_rate)) as usize;
+                        let due = *deadline
+                            .get_or_insert_with(|| midi_deadline(event.at, start, config_rate));
                         if index >= due {
                             engine.apply_midi(&mut keys, event.event);
                             pending = None;
+                            deadline = None;
                         }
                         // One event per frame preserves short late-arriving taps.
                         break;
@@ -210,7 +227,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 }
             }
             let seconds = count_frames as f32 / config_rate;
-            for t in 0..5 {
+            for t in 0..6 {
                 for ch in 0..2 {
                     peak_hold[t][ch] = peaks[t][ch].max(peak_hold[t][ch] * (-seconds * 3.).exp());
                     smooth_rms[t][ch] += (sums[t][ch] / count_frames.max(1) as f32
@@ -312,6 +329,9 @@ impl Capture {
             failed,
         })
     }
+    pub fn interrupted(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
     pub fn complete(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
             || self.captured.load(Ordering::Relaxed) >= self.rate as usize * 16
@@ -366,4 +386,30 @@ where
         move |_| failed.store(true, Ordering::Relaxed),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_deadlines_preserve_spacing_and_accept_late_events() {
+        let start = Instant::now();
+        assert_eq!(
+            midi_deadline(start + Duration::from_millis(1), start, 48_000.),
+            48
+        );
+        assert_eq!(
+            midi_deadline(start + Duration::from_millis(2), start, 48_000.),
+            96
+        );
+        assert_eq!(
+            midi_deadline(start, start + Duration::from_millis(1), 48_000.),
+            0
+        );
+        assert_eq!(midi_generation_age(8, 8), 0);
+        assert!(midi_generation_age(8, 7) > 0);
+        assert!(midi_generation_age(8, 9) < 0);
+        assert!(midi_generation_age(0, u64::MAX) > 0);
+    }
 }
